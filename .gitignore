@@ -7,13 +7,6 @@
 *.obj
 *.o
 
-# Android build: Gradle's caches, the native build, SDL cloned by Gradle, the SDK path
-/.gradle/
-/app/build/
-/app/.cxx/
-/third_party/
-/local.properties
-
 # Cache files
 __pycache__/
 
@@ -29,7 +22,6 @@ __pycache__/
 
 # runtime files
 mostwanted.toml
-android.toml
 layout.toml
 /shadercache/
 /logs/

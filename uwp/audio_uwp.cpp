@@ -1,6 +1,6 @@
 // The mixer's output through XAudio2: the game's 5.1 mix (src/sound) as it is when the console's audio is set to
 // surround, else folded to the front pair. Replay audio, My Music and a cinematic video's sound are added as on Android
-// (native/audio.cpp).
+// (upstream's native/audio.cpp).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif

@@ -122,7 +122,7 @@ namespace input {
 
 namespace {
 
-// codes as Android's (native/input.cpp): 0-7 analog A B X Y black white LT RT, 8-15 the button bits (dpad up down
+// codes as Android's (upstream's native/input.cpp): 0-7 analog A B X Y black white LT RT, 8-15 the button bits (dpad up down
 // left right, start, back, thumbs), 16-19 the left stick up down left right, 20-23 the right's
 constexpr int kFirstBit = 8;
 constexpr int kFirstStick = 16;

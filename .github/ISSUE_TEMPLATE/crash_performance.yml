@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        These problems usually depend on the GPU and its driver, so the device details and the log matter most.
+        The console model, the app type in Dev Home and the log matter most for these.
 
         > [!WARNING]
         > Don't attach or link game files (`.iso`, `default.xbe`, game data).
@@ -22,7 +22,6 @@ body:
         - Missing or wrong graphics
         - Low frame rate or stutter
         - Sound problems
-        - Overheating or battery drain
     validations:
       required: true
 
@@ -30,45 +29,49 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Where in the game, how often, and what you see. For performance, add the FPS you get (turn on the FPS counter in the options).
+      description: Where in the game, how often, and what you see. For performance, add the FPS you get (View + X shows the performance overlay).
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: App version
-      placeholder: v1.0.0
+      label: Version
+      description: The commit you built (the launcher and the log show it).
+      placeholder: 2d30c2f
     validations:
       required: true
 
-  - type: input
+  - type: dropdown
     id: device
     attributes:
-      label: Device and GPU
-      placeholder: Xiaomi Pad 7 (Snapdragon 7+ Gen 3, Adreno 732)
+      label: Console
+      options:
+        - Xbox One
+        - Xbox One S
+        - Xbox One X
+        - Xbox Series S
+        - Xbox Series X
+        - Windows PC
     validations:
       required: true
 
-  - type: input
-    id: android
+  - type: dropdown
+    id: apptype
     attributes:
-      label: Android version
-      placeholder: Android 15
+      label: App type in Dev Home
+      options:
+        - Game
+        - App
+        - Not on a console
     validations:
       required: true
-
-  - type: input
-    id: ram
-    attributes:
-      label: RAM
-      placeholder: 8 GB
 
   - type: textarea
     id: graphics
     attributes:
       label: Graphics settings
-      description: Render resolution, max frame rate, V-Sync, anisotropic filtering, anti-aliasing and screen filter, or paste `mostwanted.toml`.
+      description: Output resolution, render resolution, upscaling, frame rate cap and V-Sync, or paste `mostwanted.toml`.
       render: toml
 
   - type: textarea
@@ -76,14 +79,8 @@ body:
     attributes:
       label: Log
       description: |
-        Attach the logs by dragging the files here. The logs are in:
-        - **`MostWanted/logs`** at the top of the phone's storage (`/storage/emulated/0/MostWanted/logs`), or
-        - `Android/data/com.racas.mostwanted/files/logs` if you didn't allow all files access.
-
-        Always attach **`mostwanted.log`**. For a crash, open the game once more after it, then also attach the newest **`crash_<date>.txt`** from the same folder: it holds what the game was doing when it closed (Android 11 and newer).
-      placeholder: Drag mostwanted.log and crash_<date>.txt here.
-    validations:
-      required: true
+        Attach **`mostwanted.log`** by dragging the file here. It is in the app's `LocalState\logs` folder: on a console, through the Device Portal's File explorer (LocalAppData → the app → LocalState); on a PC, `%LOCALAPPDATA%\Packages\MostWantedBE.Xbox_*\LocalState\logs`.
+      placeholder: Drag mostwanted.log here.
     validations:
       required: true
 
@@ -98,7 +95,6 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: My device meets the requirements (Android 10+, arm64, Vulkan 1.1).
-          required: true
+        - label: The app runs as a Game in Dev Home (on a console).
         - label: I searched the existing issues and this hasn't been reported yet.
           required: true

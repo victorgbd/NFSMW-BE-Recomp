@@ -8,7 +8,7 @@ body:
     attributes:
       label: What would you like?
       description: Describe the feature, and the problem or wish behind it.
-      placeholder: A widescreen option so the game fills the whole screen instead of 4:3.
+      placeholder: An option to mirror my saves to a USB drive after every save.
     validations:
       required: true
 
@@ -19,10 +19,8 @@ body:
       options:
         - Display
         - Graphics
-        - Touch controls
-        - Gyroscope
+        - Launcher
         - Controller
-        - Keyboard and mouse
         - Sound
         - Cheats
         - Other

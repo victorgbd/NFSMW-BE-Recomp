@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! Please fill in as much as you can, since bugs are much easier to fix with the device details and the log.
+        Thanks for reporting! Please fill in as much as you can, since bugs are much easier to fix with the console details and the log.
 
         > [!WARNING]
         > Don't attach or link game files (`.iso`, `default.xbe`, game data). Issues that do will be closed.
@@ -16,7 +16,7 @@ body:
     attributes:
       label: What happened?
       description: A clear description of the bug.
-      placeholder: After the boss fight with Kintaro, the touch buttons stop responding.
+      placeholder: After the first Blacklist race, the game freezes on the loading screen.
     validations:
       required: true
 
@@ -25,9 +25,9 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Start a new game as Liu Kang
-        2. Reach the Wu Shi Academy
-        3. Open the pause menu with the back button
+        1. Start a new career
+        2. Win the race against Sonny
+        3. Wait for the loading screen
         4. ...
     validations:
       required: true
@@ -42,28 +42,34 @@ body:
   - type: input
     id: version
     attributes:
-      label: App version
-      description: The release you installed, for example `v1.0.0`.
-      placeholder: v1.0.0
+      label: Version
+      description: The commit you built (the launcher and the log show it), for example `2d30c2f`.
+      placeholder: 2d30c2f
     validations:
       required: true
 
-  - type: input
+  - type: dropdown
     id: device
     attributes:
-      label: Device
-      description: Phone or tablet model, and its chipset or GPU if you know it.
-      placeholder: Xiaomi Pad 7 (Snapdragon 7+ Gen 3, Adreno 732)
+      label: Console
+      options:
+        - Xbox One
+        - Xbox One S
+        - Xbox One X
+        - Xbox Series S
+        - Xbox Series X
+        - Windows PC
     validations:
       required: true
 
-  - type: input
-    id: android
+  - type: dropdown
+    id: apptype
     attributes:
-      label: Android version
-      placeholder: Android 15
-    validations:
-      required: true
+      label: App type in Dev Home
+      options:
+        - Game
+        - App
+        - Not on a console
 
   - type: dropdown
     id: files
@@ -81,10 +87,11 @@ body:
       label: Game mode
       description: Where in the game did it happen?
       options:
-        - Story (single player)
-        - Story (co-op)
-        - Versus
-        - Menus or extras
+        - Career
+        - Challenge Series
+        - Quick Race
+        - Split screen
+        - Menus or launcher
         - Other
 
   - type: dropdown
@@ -94,22 +101,16 @@ body:
       description: What were you playing with when it happened?
       multiple: true
       options:
-        - Touch controls
-        - Gyroscope
         - Controller
-        - Keyboard and mouse
+        - Keyboard
 
   - type: textarea
     id: log
     attributes:
       label: Log
       description: |
-        Attach the log by dragging the file here. Open the game once more after the bug so the log is complete. The logs are in:
-        - **`MostWanted/logs`** at the top of the phone's storage (`/storage/emulated/0/MostWanted/logs`), or
-        - `Android/data/com.racas.mostwanted/files/logs` if you didn't allow all files access.
-
-        Attach **`mostwanted.log`**. If the game closed by itself, also attach the newest **`crash_<date>.txt`** from the same folder (it is written the next time you open the game).
-      placeholder: Drag mostwanted.log (and crash_<date>.txt if the game closed) here.
+        Attach **`mostwanted.log`** by dragging the file here. It is in the app's `LocalState\logs` folder: on a console, through the Device Portal's File explorer (LocalAppData → the app → LocalState); on a PC, `%LOCALAPPDATA%\Packages\MostWantedBE.Xbox_*\LocalState\logs`.
+      placeholder: Drag mostwanted.log here.
     validations:
       required: true
 
@@ -117,7 +118,7 @@ body:
     id: settings
     attributes:
       label: Settings
-      description: Paste `mostwanted.toml` from `Android/data/com.racas.mostwanted/files` if you changed any settings.
+      description: Paste `mostwanted.toml` from the same `LocalState` folder if you changed any settings.
       render: toml
 
   - type: textarea

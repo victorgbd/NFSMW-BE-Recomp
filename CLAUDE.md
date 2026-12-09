@@ -9,12 +9,15 @@ An unofficial Android (arm64) port of the original Xbox game *Need for Speed: Mo
 ## This fork: Xbox One / Xbox Series (Dev Mode, UWP)
 
 This repo is a fork of MostWanted-Android (commit in `UPSTREAM_ANDROID_COMMIT`) whose goal is a UWP package for Xbox
-One / Series in Dev Mode. Everything below this section describes the Android/Linux upstream, still true for `src/`,
-`sdk/` and `generated/`. The Xbox side:
+One / Series in Dev Mode. The Android and Linux host (`native/`, `app/`, Gradle, `build.bat`, `build.sh`, the CI
+workflow) has been removed: the UWP build is the only one. The sections after this one describe upstream and are
+still true for `src/`, `sdk/` and `generated/`; where they name `native/...` or `app/...` files, those are
+upstream's (read them at the commit in `UPSTREAM_ANDROID_COMMIT`), not this repo's. The Xbox side:
 
 - `build_xbox.bat` (all; `recomp`; `app`), output `out/build/xbox-uwp/mostwanted.exe`, package with `uwp/package.ps1`
   (`-Register` on this PC, `-Sign` for the console's Device Portal). Full guide: `docs/xbox.md` (Spanish).
-- `uwp/` replaces `native/` (SDL3 has no UWP backend): `main_uwp.cpp` (CoreApplication, folders = LocalState, settings,
+- `uwp/` is the host (SDL3 has no UWP backend). From upstream's `native/` it keeps `host.h`, `saves.cpp` (the saves'
+  guard), `texture_packs.cpp` (the packs' index) and `game_host.cpp` (the focus pause), moved into `uwp/`. The rest: `main_uwp.cpp` (CoreApplication, folders = LocalState, settings,
   `app::` and `host::`; `app::Output()` is the launcher's RESOLUTION, Settings width/height, else the screen's, and the
   game's swap chain is that size with `DXGI_SCALING_ASPECT_RATIO_STRETCH`), `launcher_uwp.cpp` (ImGui launcher laid
   out as the 360 port's, with its own small D3D12 renderer torn down before the game's: file browser over
@@ -58,49 +61,34 @@ One / Series in Dev Mode. Everything below this section describes the Android/Li
 
 ## Build
 
-Everything runs on Windows. Requirements: Visual Studio 2022 C++ tools, plus Android SDK Platform 34, NDK `28.2.13676358` and CMake `3.31.6`. Java 17–21 is needed for Gradle 8.7 (`.vscode/settings.json` points to JDK 17). Python is used only to pull the xbe out of an ISO.
+Everything runs on Windows: `build_xbox.bat` (all; `recomp`; `app`), described in the fork section above and in
+`docs/xbox.md`. Requirements: Visual Studio 2022 or newer with the C++ tools, its Clang component and the Windows SDK
+10.0.26100, and Python (only to pull the xbe out of an ISO with `tools/xdvdfs.py`).
 
-- `build.bat` runs the full pipeline:
-  1. Checks the tools.
-  2. Gets `assets/default.xbe`. If it is missing, `python -I tools/xdvdfs.py <iso> default.xbe assets/default.xbe` extracts it from `assets/*.iso` or `iso/*.iso`.
-  3. Builds the recompiler (`tools/CMakeLists.txt` → `out/build/android-tools/xbe_recomp.exe` and `xbe_symbols.exe`) with clang-cl.
-  4. Writes the `[symbols]` table into `config/game.toml` with `xbe_symbols`, only if the file doesn't have one yet.
-  5. Runs `xbe_recomp config/game.toml --xdk <sdk>/xdk` → `generated/game/`.
-  6. Runs `gradlew.bat assembleRelease`.
-- To rebuild only the APK after editing host code (no re-recompile): `gradlew.bat assembleRelease`. Output: `app/build/outputs/apk/release/app-release.apk`, signed with the debug key.
-- After editing `config/game.toml` (hooks, symbols, ABI, partitions), the recompile step has to run again. Run `build.bat`, or run the two `out/build/android-tools` commands by hand.
-- `gradlew.bat assembleDebug` still builds the native code as Release: unoptimized recompiled code is too slow to run.
-- Install: `adb install -r app/build/outputs/apk/release/app-release.apk`. On the device, settings (`mostwanted.toml`, `android.toml`, `layout.toml`) and the shader cache are in `Android/data/com.racas.mostwanted/files`; saves in `/storage/emulated/0/MostWanted/hdd` and logs in `/storage/emulated/0/MostWanted/logs` (`HddDir`, `LogDir` in `native/main.cpp`). All files access is required: the activity's dialog can't be turned down, and `main` waits for the MostWanted folder to be writable before anything else (`WaitForSharedAccess`). The first launch after an update from a version with the saves in `files/hdd` copies them to `MostWanted/hdd` (through `hdd.copying`, renamed when complete) and leaves the old copy; a failed copy plays on the old one. Crashes go in the same folder as `crash_<date>.txt` at the next launch (`CrashLogs.java`): Android 11+ hands the app its own exits (`ApplicationExitInfo`), a native crash's tombstone (protobuf from Android 12, written out as tombstone text), an ANR's traces.
-- The first native build compiles 128 partitions of recompiled code and takes 30–90 minutes.
-- `-PxbeGenerated=<dir> -PxbeImage=<file>` makes Gradle build recompiled code from somewhere other than `generated/game`.
+- After editing `config/game.toml` (hooks, symbols, ABI, partitions), the recompile step has to run again
+  (`build_xbox.bat` or `build_xbox.bat recomp`).
+- The first build compiles 128 partitions of recompiled code; a change to the target's include directories or flags
+  compiles them all again.
 
-There are no tests or linters in this repo.
-
-Linux (x86-64): `./build.sh` runs the same pipeline natively with clang: the recompiler into `out/build/linux-tools`, `default.xbe` from an ISO with `tools/xdvdfs.py`, the symbols, the recompile, then the root `CMakeLists.txt` as an executable, `out/build/linux/mostwanted` (`-march=x86-64-v2`; `./build.sh debug` sets `XBE_VERBOSE_LOG`). To rebuild after host edits: `cmake --build out/build/linux --target main`. SDL3 is the system's (`find_package(SDL3)`), else fetched and linked statically. The game is looked for in `assets/` or `iso/` beside the executable or in any folder above it, then the working folder (`native/game_files.cpp`); a loose `default.xbe` counts as the extracted game only with its `NFS` folder beside it, else the `.iso` beside it is mounted (the build leaves the extracted xbe in `assets/`, and taking it alone booted with no data and crashed in 0x1C0BD0); settings, `hdd`, `logs` and `shadercache` go beside the executable.
-
-Performance: an empty file named `perf` in `Android/data/com.racas.mostwanted/files` turns on `XBE_PERF` (`native/main.cpp`). The log then gets a line a second from `D3DDevice_Swap` (`src/d3d/d3d8.cpp`, counters in `src/d3d/gpu_frame.h`): fps, the title thread's own time, the render thread's, GPU time from timestamps, draws and renderings; and every 600 frames the frame's renderings with the GPU time of each. `-Pdebuggable` makes `simpleperf record --app com.racas.mostwanted` work; symbolize with the unstripped `libmain.so` under `app/build/intermediates/cxx`.
-
-## CI/CD
-
-`.github/workflows/build.yml` runs on Windows for each `v*` tag, and by hand (workflow_dispatch, artifact only). It decrypts `ci/default.xbe.enc` (not in the repo yet: make it with the command in the workflow's header) with the `XBE_KEY` secret (AES-256-CBC, PBKDF2, 200000 iterations; the command to make it is in the workflow's header), checks its SHA-1, runs `build.bat` with `GRADLE_ARGS` setting `-PversionCode`/`-PversionName` from the tag, and for a tag publishes a release with `ci/release-notes.md` and the commits since the previous tag. `app/build.gradle` signs with a release key from the `BLACK_KEYSTORE*` environment variables when they are set (the workflow sets them from the `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` repository secrets), else the debug key. Releases since v1.0.0 are signed with the keystore in `.local/` (gitignored); a different key breaks every installed copy's updates. `UpdateChecker.REPO` names the repository whose latest release the app checks.
+There are no tests or linters in this repo, and no CI: upstream's Android workflow was removed (`ci/default.xbe.enc`
+is gitignored).
 
 ## Where the SDK comes from
 
-The SDK is vendored in `sdk/` (upstream commit in `sdk/UPSTREAM_COMMIT`), changed in three places: `kPhysicalSize` is 128 MB (see Memory below), `ExQueryNonVolatileSetting` takes XC_LANGUAGE from a weak `app::ConsoleLanguage()`, which `src/game/game.cpp` defines, and `kernel/files.cpp` reads D:'s files from `SetDiscOverlay`'s folder (`MostWanted/mods`) when they are there. Keep `kernel/objects.cpp` notifying every waiter on every signal: notifying only the waiters of the object that changed hung Most Wanted in loading screens (the title spun at 0x087AB5 walking a stream list another thread never filled). Both `CMakeLists.txt` files look for the SDK in this order: `sdk/` in the repo, then `../XboxXBE-Recomp` beside the repo. If neither exists, they FetchContent the SDK's `main` branch. A sibling checkout lets you read or change the runtime (`<sdk>/runtime/{app,core,kernel,xdk,gpu,audio}`), whose headers (`app/app.h`, `kernel/kernel.h`, `xdk/hle.h`, `core/input.h`, ...) the host code includes. Gradle's `fetchSDL` task shallow-clones SDL `release-3.4.16` into `third_party/SDL`. Its Java sources go into the APK and its C side becomes `libSDL3.so`. glslang, toml++ and imgui are fetched by CMake.
+The SDK is vendored in `sdk/` (upstream commit in `sdk/UPSTREAM_COMMIT`), changed in three places: `kPhysicalSize` is 128 MB (see Memory below), `ExQueryNonVolatileSetting` takes XC_LANGUAGE from a weak `app::ConsoleLanguage()`, which `src/game/game.cpp` defines, and `kernel/files.cpp` reads D:'s files from `SetDiscOverlay`'s folder (`MostWanted/mods`) when they are there. Keep `kernel/objects.cpp` notifying every waiter on every signal: notifying only the waiters of the object that changed hung Most Wanted in loading screens (the title spun at 0x087AB5 walking a stream list another thread never filled). Both `CMakeLists.txt` files look for the SDK in this order: `sdk/` in the repo, then `../XboxXBE-Recomp` beside the repo. If neither exists, they FetchContent the SDK's `main` branch. A sibling checkout lets you read or change the runtime (`<sdk>/runtime/{app,core,kernel,xdk,gpu,audio}`), whose headers (`app/app.h`, `kernel/kernel.h`, `xdk/hle.h`, `core/input.h`, ...) the host code includes. toml++ and imgui are fetched by CMake.
 
 ## Architecture
 
-The root `CMakeLists.txt` builds one shared library, `libmain.so`, which SDL's activity loads. It is made from:
+The root `CMakeLists.txt` builds one executable, `mostwanted.exe` (`uwp/uwp.cmake`). It is made from:
 
 - **`generated/game/`**: recompiler output (`x86_recomp.N.cpp` for N < `partitions`, `x86_func_mapping.cpp`, `image_symbols.h`). Compiled with `-O2 -w`. Never edit it by hand. Change `config/game.toml` or the host code and recompile instead.
-- **The SDK runtime** (`<sdk>/runtime/*/*.cpp`), without the Windows-only parts and the parts this repo replaces. The regex filter in `CMakeLists.txt` drops `app/`, `core/input.cpp`, `gpu/d3d12`, `gpu/render_thread`, `audio/xaudio2`, `xdk/dsound` and `xdk/d3d8`.
+- **The SDK runtime** (`<sdk>/runtime/*/*.cpp`), without the parts this repo replaces. The regex filter in `uwp/uwp.cmake` drops `app/`, `core/input.cpp`, `gpu/render_thread`, `audio/xaudio2`, `xdk/dsound` and `xdk/d3d8`.
 - **`src/`**, the game-specific host, organized as `src/<area>/*.cpp` and globbed by CMake:
   - `src/game/`: game hooks and patches. `game.cpp` has the language glue (`app::ConsoleLanguage`) and `WidenAspect` (the cameras' frame width at 0x427C00 set to the frame's aspect). `fe_mouse.cpp` makes the touch screen FEng's mouse (below; its interface is `src/common/fe_mouse.h`). `options_menu.cpp` puts the settings in the game's own OPTIONS menu (below). No `[[hook]]` yet. The code carried over from Black (weapon cheats, mouse look, walk key, FOV, typed names) and Shaolin Monks (cheats, menu and prompt taps found in what it drew) is gone.
   - `src/d3d/`: the title's Direct3D 8 (XDK 5849) entry points. `Direct3D_CreateDevice` also sets the device fields the library's init would (FVF shader, vertical blank event, display flags) and starts the vertical blank thread, which Black did from a hook. `render_thread.cpp` records D3D calls on the game's render thread and replays them on a dedicated Vulkan thread. Vertex, texture and surface memory is read at draw time, the way the console GPU reads it, so XDK fences, busy checks and locks wait on that replay.
   - `src/sound/`: DirectSound reimplemented (buffers, streams, ADPCM decode, mixer, reverb).
   - `src/common/`: `game_info.cpp` defines `app::kGame`, the struct that describes the game to the runtime (title, settings file, option bindings, load/save/init, pad and rumble filters, UI callback). Also here: the settings' rows (`menu.cpp`: `app::rows`, which the game's options menu shows, and the CHEATS page, which the game's menu does not show; the ImGui panel, on F10 and the touch gear, shows the CHEATS page alone, the gear pausing a race first (Start) and opening the panel once the press is out), `options.h` (`game::Options`, saved to `mostwanted.toml`) and translations.
-- **`native/`**, the Android host, shared with Linux. On Linux `main_linux.cpp` replaces `main.cpp` (the window and its display modes, F11/Alt+Enter, the settings beside the executable, a crash handler that logs the guest stack); the other files build for both, Android-only code (JNI, the activity, Android's window pointer, the battery) under `#ifdef __ANDROID__`, and `src/d3d/render_thread.cpp` has SSE2 beside its NEON. On Linux the touch screen's prompts ("Tap anywhere") are off (`src/game/prompts.cpp`), the touch controls show only after a touch, ANDROID OPTIONS is LINUX OPTIONS, and the update check opens the releases page. `main.cpp` runs SDL's window and event loop, the app lifecycle and foreground/surface handling. `vulkan.cpp` is the Vulkan backend, and `vk_shader.cpp` compiles the SDK's HLSL shader translations to SPIR-V with glslang. The rest: `touch.cpp` (touch controls and layout editor, plus keyboard and mouse), `gyro.cpp` (tilt steering), `input.cpp` (controllers, and the settings panel's CONTROLLER page bindings, saved as `[pad]` in `mostwanted.toml`, laid over SDL's mapping), `audio.cpp`, `ui.cpp` (ImGui), and `game_files.cpp`, which finds the game files or ISO and checks the xbe's SHA1 against `kImageSha1`. `host.h` declares the interfaces these parts share. `native/compat/crt.h` is force-included into all host sources (not the generated ones).
-- **`app/`**: Gradle module. `MostWantedActivity.java` (package `com.racas.mostwanted`) extends `SDLActivity`. It asks for all-files access (the storage permission on Android 10) and creates `/storage/emulated/0/MostWanted` and `files/assets`, which are where the game files are looked for, along with a `MostWanted` folder at the top of each SD card. `UpdateChecker.java` asks `REPO` (RanggaCasper/MostWanted-Android) for its latest release; it is off while `REPO` is empty.
+- **`uwp/`**, the host: see the fork section at the top.
 
 ### How recompiled code reaches the host
 
@@ -160,5 +148,5 @@ Only the USA Black Edition disc: `default.xbe` SHA-1 `f636a16af04171089f879a4bed
 ## Conventions
 
 - Native code is C++20 and is compiled with `-fsigned-char -fno-strict-aliasing`, matching x86 semantics.
-- Only arm64-v8a is built, minSdk 29 (`native/compat/crt.h` supplies `memfd_create`, which bionic has from API 30). Libraries are linked with 16 KB page alignment.
+- x64 only, `-march=btver2 -mno-sse4a` (the Xbox One's Jaguar), against the Store CRT and `WindowsApp.lib`.
 - Comment style is terse, lowercase, and explains *why*, as in the existing files.

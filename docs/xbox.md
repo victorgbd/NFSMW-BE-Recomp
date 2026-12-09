@@ -3,9 +3,10 @@
 Port de *Need for Speed: Most Wanted* Black Edition (Xbox original, USA, título 4541007B) a Xbox One y Xbox Series
 como app UWP en modo desarrollador. Parte de [MostWanted-Android](https://github.com/RanggaCasper/MostWanted-Android)
 (commit en `UPSTREAM_ANDROID_COMMIT`): el mismo código recompilado (`generated/game`), el mismo runtime del SDK
-XboxXBE-Recomp (`sdk/`) y la misma capa del juego (`src/`). Cambia el host: `uwp/` en lugar de `native/`.
+XboxXBE-Recomp (`sdk/`) y la misma capa del juego (`src/`). Cambia el host: `uwp/` en lugar de `native/`. El host
+de Android y Linux (`native/`, `app/`, Gradle) ya no está en este repo; la tabla compara con el original.
 
-| Pieza | Android / Linux | Xbox (UWP) |
+| Pieza | Android / Linux (original) | Xbox (UWP) |
 |---|---|---|
 | Ventana y bucle | SDL3 (`native/main.cpp`) | CoreApplication / CoreWindow (`uwp/main_uwp.cpp`) |
 | GPU | Vulkan (`native/vulkan.cpp`) | Direct3D 12 del SDK (`sdk/runtime/gpu/d3d12.cpp`), shaders DXBC con FXC |
@@ -73,7 +74,7 @@ las de ahora en `copias\antes_de_restaurar_*.zip`). El fondo y los iconos son lo
 `fondo_lanzador.png` no va a git, es arte del juego); uno en `LocalState\fondo_lanzador.png` (1920x1080) tiene preferencia.
 
 `LocalState` guarda también los ajustes (`mostwanted.toml`, `launcher.toml`), las partidas (`hdd\`), sus copias
-(`backups\`, `copias\`), los logs (`logs\`) y los mods (`mods\`, como en Android).
+(`backups\`, `copias\`), los logs (`logs\`) y los mods (`mods\`).
 
 ## Controles
 
@@ -96,7 +97,8 @@ Pendiente (orden aproximado):
 
 - **Ganchos gráficos de Android que el D3D12 aún no tiene**: CAR REFLECTIONS OFF (cubo gris), ROAD REFLECTIONS OFF
   (negro), SHADOWS OFF (saltar el multiply de sombras del mundo), paquetes de texturas (`BindReplacement`), fotos y
-  vídeo del modo cinemático. Están en `native/vulkan.cpp`; las opciones existen pero en Xbox no hacen todo.
+  vídeo del modo cinemático. Están en `native/vulkan.cpp` del proyecto original (MostWanted-Android); las opciones
+  existen pero en Xbox no hacen todo.
 - **Espejo de partidas en USB** (la opción "En la consola y en un USB" del port de 360, que reescribe `partidas.zip`
   tras cada guardado): falta un gancho al cerrar el juego un fichero de partida.
 - **My Music** con Media Foundation (en UWP sí hay decodificador de MP3/AAC).

@@ -1,5 +1,5 @@
 #pragma once
-// What the Android host's parts share: the window, the app's lifecycle and the event routing
+// What the host's parts share (upstream's native/host.h, kept for src/ and the files moved from native/)
 #include <cstdint>
 #include <filesystem>
 

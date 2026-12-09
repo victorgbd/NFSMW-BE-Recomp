@@ -13,23 +13,21 @@ file(GLOB RUNTIME_SOURCES ${SDK}/runtime/*/*.cpp)
 list(FILTER RUNTIME_SOURCES EXCLUDE REGEX
      "/runtime/app/|/core/input\\.cpp$|/gpu/render_thread\\.cpp$|/audio/xaudio2\\.cpp$|/xdk/(dsound|d3d8)\\.cpp$")
 file(GLOB GAME_HOST_SOURCES CONFIGURE_DEPENDS ${GAME}/*/*.cpp)
-# the Android host's portable parts: the saves' guard, texture packs' index, the focus pause
-set(SHARED_HOST_SOURCES ${NATIVE}/saves.cpp ${NATIVE}/texture_packs.cpp ${NATIVE}/game_host.cpp)
 file(GLOB UWP_SOURCES CONFIGURE_DEPENDS ${UWP}/*.cpp)
 set(IMGUI_SOURCES ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
 
-add_executable(main WIN32 ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${SHARED_HOST_SOURCES} ${UWP_SOURCES} ${GEN_SOURCES}
+add_executable(main WIN32 ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${UWP_SOURCES} ${GEN_SOURCES}
                ${IMGUI_SOURCES} ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp)
 set_target_properties(main PROPERTIES OUTPUT_NAME mostwanted)
 # uwp/compat before the rest: its SDL3/SDL.h, pthread.h and strings.h stand in for what src/ includes
 target_include_directories(main BEFORE PRIVATE ${UWP}/compat)
-target_include_directories(main PRIVATE ${UWP} ${NATIVE} ${GAME} ${SDK}/runtime ${GEN}
+target_include_directories(main PRIVATE ${UWP} ${GAME} ${SDK}/runtime ${GEN}
                            ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(main SYSTEM PRIVATE ${imgui_SOURCE_DIR})
 target_compile_definitions(main PRIVATE XBE_UWP=1 UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
                            _WIN32_WINNT=0x0A00 WINRT_LEAN_AND_MEAN)
-set(HOST_SOURCES ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${SHARED_HOST_SOURCES} ${UWP_SOURCES})
+set(HOST_SOURCES ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${UWP_SOURCES})
 # x86 chars are signed, as the game's code and the runtime were written for
 set_source_files_properties(${HOST_SOURCES} PROPERTIES COMPILE_OPTIONS
     "-fno-strict-aliasing;-fsigned-char;-Wno-everything;-include;${UWP}/compat/crt_uwp.h")

@@ -1,6 +1,6 @@
 // ImGui's input on UWP: the window's keys (a keyboard on a PC, or a console's) come from the UI thread under
 // app::UiLock; the first controller steps through the settings panel, read each frame on the render thread. And the
-// game's body font for the panel, as on Android (native/ui.cpp).
+// game's body font for the panel, as on Android (upstream's native/ui.cpp).
 #include <chrono>
 #include <cmath>
 #include <vector>
