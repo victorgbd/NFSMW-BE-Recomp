@@ -1,0 +1,58 @@
+# build
+/out/
+/build/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+
+# Android build: Gradle's caches, the native build, SDL cloned by Gradle, the SDK path
+/.gradle/
+/app/build/
+/app/.cxx/
+/third_party/
+/local.properties
+
+# Cache files
+__pycache__/
+
+# recompiled code, derived from the game
+/generated/
+
+# user's own game files
+/assets/
+/iso/
+/Iso/
+/extracted/
+/mods/
+
+# runtime files
+mostwanted.toml
+android.toml
+layout.toml
+/shadercache/
+/logs/
+/hdd/
+/CrashDumps/
+
+# editors
+.vs/
+.vscode/
+.idea/
+
+# Local temporary folder
+.local
+
+# livery studio
+/studio/
+
+# Xbox (UWP) build
+/logs_recomp.txt
+launcher.toml
+/copies/
+# the launcher's backdrop, game art (copied from the Xbox 360 port's nativo/uwp/Assets)
+/uwp/Assets/fondo_lanzador.png
+
+# encrypted game xbe for CI: kept out of the public repo
+/ci/default.xbe.enc
