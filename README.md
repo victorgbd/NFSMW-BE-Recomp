@@ -36,12 +36,18 @@ A controller-driven launcher opens before the game, laid out as the [Xbox 360 po
 
 ## Installation (Xbox Developer Mode)
 1. Activate Developer Mode on the console (the *Dev Mode Activation* app), open *Dev Home* and enable the *Device Portal*.
-2. Build the package on a PC (see [Building](#building)) and sign it: `powershell -ExecutionPolicy Bypass -File uwp\package.ps1 -Sign`. This makes `out\build\xbox-uwp\mostwanted.msix` and its certificate `mostwanted.cer`.
-3. In the Device Portal choose **Add** and upload the `.msix`, with `Microsoft.VCLibs.x64.14.00.appx` as a dependency if the console doesn't have it (it is in the Windows SDK, under `ExtensionSDKs\Microsoft.VCLibs\14.0\Appx\Retail\x64`).
-4. In *Dev Home*, set the app's type to **Game** (View details → App type), so it gets a game's memory and GPU share.
-5. Put the game on a USB drive (the `.iso` at the root or in a `MostWanted` folder) or in the app's `LocalState` folder, start the app and choose it in the launcher.
+2. Download the `.msix` from the [latest release](https://github.com/victorgbd/NFSMW-BE-Recomp/releases).
+3. In the Device Portal choose **Add** and upload the `.msix`. If it asks for a dependency, the console needs `Microsoft.VCLibs.140.00` for x64.
+4. In *Dev Home*, set the app's type to **Game** (View details → App type), so it gets a game's memory and GPU share. Installing through the Device Portal sets it back to App, so check this after every install.
+5. Put your `.iso` on a USB drive (exFAT or NTFS; at the root or in a `MostWanted` folder), start the app and choose it in the launcher.
 
-To try it on the same PC instead: `uwp\package.ps1 -Register` (needs Windows' developer mode).
+To update, install the new package on top. **Do not uninstall the app**: that deletes its data folder, with your saves.
+
+### On a Windows PC
+Install the release's `.cer` into *Local Machine → Trusted People*, then open the `.msix` to install it.
+
+### Building the package yourself
+See [Building](#building), then `powershell -ExecutionPolicy Bypass -File uwp\package.ps1 -Sign` makes a signed `out\build\xbox-uwp\mostwanted.msix`. To try it on the same PC instead: `uwp\package.ps1 -Register` (needs Windows' developer mode).
 
 Settings, saves, backups and logs are kept in the app's `LocalState` folder.
 
