@@ -25,12 +25,15 @@ upstream's (read them at the commit in `UPSTREAM_ANDROID_COMMIT`), not this repo
   languages, texts in `launcher_texts.inc`, the CJK ones with the system's faces, the atlas made again on a change),
   `overlay_uwp.cpp` (the 360
   port's performance box: View + X / F2, frame times, CPU per thread through Toolhelp32, GPU from the D3D12 backend's
-  per-submission timestamps, `gpu::GpuBusyNs`), `input_uwp.cpp` (Windows.Gaming.Input, pad bindings, no keyboard page), `audio_uwp.cpp` (XAudio2 5.1),
+  per-submission timestamps, `gpu::GpuBusyNs`), `input_uwp.cpp` (Windows.Gaming.Input, pad bindings; a keyboard as port 0's pad with fixed keys and no
+  bindings page: arrows the dpad, WASD driving, Enter/Space A, Esc/Backspace/Shift B, X, C Y, Q/E White/Black, P
+  Start, Tab Back, IJKL the right stick; F10 and Alt come through `AcceleratorKeyActivated`), `audio_uwp.cpp` (XAudio2 5.1),
   `ui_uwp.cpp` (ImGui input, game font), `files_uwp.cpp` (USB files via StorageFile handles), `stubs_uwp.cpp` (touch,
   gyro, video, music, the SDL shim's bodies). `uwp/uwp.cmake` is included by the root `CMakeLists.txt` when `XBE_UWP`
-  is on, and returns before the Android/Linux part.
+  is on (the only build; the root `CMakeLists.txt` stops without it).
 - `uwp/compat/` stands in for what `src/` includes (`SDL3/SDL.h` with only the calls src makes, `pthread.h`,
   `strings.h`, `crt_uwp.h` force-included): keep `src/` as upstream has it. The only src changes are the
+  touch and keyboard pages left empty (`rows::Page`, so CONTROLS is the pad's), the credits' libraries, the
   `XBOX OPTIONS` name in `src/game/options_menu.cpp` and `src/common/menu.cpp` under `XBE_UWP`: `DrawFpsCounter`
   returns at once (the overlay draws instead, on the same settings) and GRAPHICS gets a RESOLUTION row over RENDER
   RESOLUTION stepping through `uwp/resolutions.h` (the launcher's list), and UPSCALING and FSR SHARPNESS under it;
@@ -44,12 +47,14 @@ upstream's (read them at the commit in `UPSTREAM_ANDROID_COMMIT`), not this repo
   (`SetThreadDescription` direct), `kernel/boot.cpp` (no relaunch), `gpu/d3d12.cpp` (`CreateSwapChainForCoreWindow`,
   sizes from `uwp::WindowPixels`, ImGui frame from `ui::NewFrame`, game font upload). Not under `XBE_UWP`, in
   `gpu/d3d12.cpp`: the depth rule and vertex fog as `native/vulkan.cpp` has them, the car reflection's cube copied from
-  its six face targets (`BindCubeTargets`, kept across a render scale change), per-submission GPU timestamps, and the
-  DXBC disk cache (`shadercache/d3d12/shaders.bin` in LocalState, read whole at Init after the package's seed
+  its six face targets (`BindCubeTargets`, kept across a render scale change), per-submission GPU timestamps, four
+  frames in flight and back buffers (`kFrames`; with three, vsync on a 144 Hz composed window ran at 48 fps, the
+  render thread waiting in `ResetFrame` while the GPU idled), and the DXBC disk cache (`shadercache/d3d12/shaders.bin` in LocalState, read whole at Init after the package's seed
   `shadercache/shaders.bin`, which `uwp/package.ps1` carries only with `-ShaderSeed <file>`; none for now), and the
   pipelines' keys (`pipelines.bin` beside it, every PSO made): at the first present a thread makes those of earlier
   runs whose shaders are cached, the render thread taking them (`pre_done_`) or claiming what it makes first; under
-  `XBE_UWP` only while SHADER PRELOADING is on (`uwp::ShaderPreload`, on by default in `main_uwp.cpp`). And AMD FSR
+  `XBE_UWP` only while SHADER PRELOADING is on (`uwp::ShaderPreload`, on by default in `main_uwp.cpp`). And with vsync, `WaitGpuFrame` waiting on the present before the last (the
+  queue's wait for a back buffer put title, render thread and GPU in a row). AMD FSR
   1.0 at the present (`FsrFrame`, `kFsrHlsl`: EASU from the frame into `fsr_tex_`, or a plain blit when it is no
   smaller, then RCAS into the back buffer with the gamma ramp), by `app::Settings` `upscale` (0 bilinear, 1 FSR, 2
   RCAS only) and `fsr_sharpness` (stops off), fields added to the SDK's `app/app.h` and saved by `main_uwp.cpp`.

@@ -61,12 +61,14 @@ namespace gpu {
 
 namespace {
 
-constexpr int kFrames = 3;
+// frames in flight, and back buffers: with vsync the queue waits for a buffer the compositor gives back at a blank,
+// and with three the render thread waited on the fence three frames back (ResetFrame) while the GPU idled
+constexpr int kFrames = 4;
 constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still be read back
 constexpr uint64_t kUploadSize = 64ull << 20;
 // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
 constexpr uint64_t kUploadReserve = 8ull << 20;
-constexpr uint32_t kSrvCount = 3 * 32768;
+constexpr uint32_t kSrvCount = kFrames * 32768;  // 32768 a frame
 constexpr uint32_t kSamplerCount = 2048;
 constexpr uint32_t kRtvCount = 1024;
 constexpr uint32_t kDsvCount = 256;
@@ -3956,6 +3958,14 @@ D3D12Backend* g_d3d12 = nullptr;
 }
 
 void D3D12Backend::WaitGpuFrame(uint64_t n) {
+    // with vsync the queue waits for a free back buffer at a blank, so a present's fence comes a blank or more after its
+    // work: waiting for the last one put the title, the render thread and the GPU in a row, and a frame of a little
+    // over two refreshes took three (48 fps at 144 Hz; 30 at 60 once title and GPU pass 16.7 ms). One frame more in
+    // flight keeps the GPU fed through the wait.
+    if (app::Get().vsync) {
+        if (n == 0) return;
+        n--;
+    }
     // the render thread may not have taken that present yet: the title has recorded it, so it comes
     auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (presents_seen_.load() <= n) {

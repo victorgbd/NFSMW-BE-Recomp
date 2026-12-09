@@ -108,6 +108,19 @@ RawPad ReadAnyPad() {
     return first;
 }
 
+// the keyboard's keys held now, by virtual key: the window's thread sets them, the game's pad read takes them
+std::atomic<bool> g_keys[256];
+
+void KeyEvent(uint32_t vk, bool down) {
+    if (vk < 256) g_keys[vk].store(down, std::memory_order_relaxed);
+}
+
+void ClearKeys() {
+    for (auto& k : g_keys) k.store(false, std::memory_order_relaxed);
+}
+
+bool KeyHeld(uint32_t vk) { return vk < 256 && g_keys[vk].load(std::memory_order_relaxed); }
+
 bool PanelChord(const RawPad& pad) {
     static bool held = false;
     bool both = (pad.buttons & (kLeftThumb | kRightThumb)) == (kLeftThumb | kRightThumb);
@@ -346,9 +359,57 @@ std::string PressedPadInput() {
     return {};
 }
 
-// ---- the keyboard's (common/mouse_keyboard.h): none on a console
-void ReleaseCursor() {}
-void Keyboard(Pad&) {}
+// ---- the keyboard (common/mouse_keyboard.h): fixed keys onto port 0's pad, for a PC or a USB keyboard on the console;
+// no bindings page. Arrows the dpad (menus), WASD driving (W gas, S brake, A/D steer), IJKL the right stick.
+namespace {
+
+struct KeyButton {
+    uint32_t vk;
+    int analog;       // index into Pad::analog, -1 for a digital button
+    uint16_t button;  // Pad::buttons bit
+};
+// A B X Y black white LT RT; dpad up down left right, start, back, left thumb, right thumb
+constexpr KeyButton kKeyButtons[] = {
+    {0x0D, 0, 0},       // Enter: A
+    {0x20, 0, 0},       // Space: A (the e-brake)
+    {0x1B, 1, 0},       // Escape: B (back)
+    {0x08, 1, 0},       // Backspace: B
+    {0x10, 1, 0},       // Shift: B (nitrous)
+    {'X', 2, 0},        // X: X (speedbreaker)
+    {'C', 3, 0},        // C: Y (look back)
+    {'E', 4, 0},        // E: Black (RB)
+    {'Q', 5, 0},        // Q: White (LB)
+    {'S', 6, 0},        // S: LT (brake)
+    {'W', 7, 0},        // W: RT (gas)
+    {0x26, -1, 0x01},   // arrows: the dpad
+    {0x28, -1, 0x02},
+    {0x25, -1, 0x04},
+    {0x27, -1, 0x08},
+    {'P', -1, 0x10},    // P: Start (pause)
+    {0x09, -1, 0x20},   // Tab: Back
+    {'V', -1, 0x40},    // V: left thumb
+    {'B', -1, 0x80},    // B: right thumb
+};
+
+int16_t Axis(uint32_t minus, uint32_t plus) {
+    return int16_t((uwp::KeyHeld(plus) ? 32767 : 0) - (uwp::KeyHeld(minus) ? 32767 : 0));
+}
+
+}  // namespace
+
+void ReleaseCursor() { uwp::ClearKeys(); }
+void Keyboard(Pad& pad) {
+    for (const KeyButton& k : kKeyButtons) {
+        if (!uwp::KeyHeld(k.vk)) continue;
+        if (k.analog >= 0)
+            pad.analog[k.analog] = 255;
+        else
+            pad.buttons |= k.button;
+    }
+    if (int16_t x = Axis('A', 'D')) pad.lx = x;
+    if (int16_t x = Axis('J', 'L')) pad.rx = x;
+    if (int16_t y = Axis('K', 'I')) pad.ry = y;
+}
 const Action* Actions(size_t* count) {
     *count = 0;
     static const Action none{"", "", ""};

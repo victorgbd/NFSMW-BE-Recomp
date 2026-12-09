@@ -64,6 +64,10 @@ enum PadButton : uint32_t {
     kRightThumb = 0x2000,
 };
 RawPad ReadPad(int port);
+// the keyboard's held keys (input_uwp.cpp), set from the window's key events; port 0's pad takes them in game
+void KeyEvent(uint32_t virtual_key, bool down);
+void ClearKeys();
+bool KeyHeld(uint32_t virtual_key);
 // the first controller with anything pressed, else the first connected one
 RawPad ReadAnyPad();
 

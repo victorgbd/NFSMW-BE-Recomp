@@ -87,6 +87,9 @@ las de ahora en `copias\antes_de_restaurar_*.zip`). El fondo y los iconos son lo
 - **LS + RS** (pulsar los dos sticks) abre el panel de ajustes de ImGui (trucos). El menú OPCIONES del juego tiene
   **XBOX OPTIONS** con los ajustes del port (gráficos, mando, general).
 - B nunca cierra la app: el botón atrás del sistema se captura.
+- **Teclado** (en un PC, o uno USB en la consola), como el mando del jugador 1, con teclas fijas: flechas la cruceta
+  (menús), W acelerar, S frenar, A / D girar, Enter o Espacio A, Esc o Retroceso B, Mayús B (nitro), X, C Y (mirar
+  atrás), Q / E White / Black, P Start (pausa), Tab Back, I J K L el stick derecho. F10 abre el panel de trucos.
 
 ## Estado y pendientes
 
@@ -105,6 +108,12 @@ Pendiente (orden aproximado):
 - Ocultar en XBOX OPTIONS las páginas de táctil y teclado, y un icono propio en lugar de Tux.
 - Comprobar en la consola que tiene las fuentes japonesa, coreana y china (en el PC están).
 - `XLaunchNewImage` (el juego pidiendo otro xbe) termina la app: un paquete no puede lanzar otro exe.
+- Visto al probar en el PC (9-12-2026): en una carrera de aceleración en la que se fundió el motor, la repetición no
+  dibujaba ningún coche (en las demás carreras sí); en CONTROLES, con una fila de asignación seleccionada, el primer B
+  no sale de la sección; la pestaña MY MUSIC del panel F10 aparece aunque My Music no funciona en Xbox; en una
+  pantalla de 144 Hz con sincronización vertical va a 53-62 fps: no es el juego, en ese portátil (híbrido Intel +
+  GTX 1650) cualquier ventana con Present(1) va a 48 por segundo, también un programa D3D11 vacío y también en la
+  Intel; sin sincronización (que en ventana no corta la imagen) el juego va a 130-144.
 
 ## Caché de shaders
 
@@ -120,6 +129,11 @@ propia.
 
 Lo que no se puede precompilar desde el PC es el paso del driver de DXBC al código de la GPU de la consola, que
 ocurre al crear cada pipeline (PSO). Ese coste es menor que el de FXC.
+
+Con **sincronización vertical**, la cola de la GPU espera a que DWM devuelva un búfer en un refresco: el juego
+espera al fotograma de hace dos (no al anterior) y el backend tiene cuatro en vuelo, o la CPU y la GPU quedaban en
+fila (48 fps en una pantalla de 144 Hz, 30 en una de 60 si juntas pasan de 16,7 ms). El archivo `perf` en
+`LocalState` activa las líneas `perf:` del log, una por segundo.
 
 Para ese paso está **SHADER PRELOADING** (XBOX OPTIONS > GRÁFICOS, activado por defecto en esta versión): cada
 pipeline que se crea queda apuntada en `LocalState\shadercache\d3d12\pipelines.bin` (solo la clave, sin código

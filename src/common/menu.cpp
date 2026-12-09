@@ -330,7 +330,12 @@ constexpr Row kCheatRows[] = {
 
 // the credits' names, an info row's id; as they are, untranslated
 const char* const kCreditNames[] = {"Rangga Casper", "Zukiru", "bagasromadon", "TGP482",
-                                    "SDL, glslang, toml++, Dear ImGui", "xemu, Cxbx-Reloaded",
+#ifdef XBE_UWP
+                                    "toml++, ImGui, AMD FSR",  // the Xbox build's (no SDL, no glslang)
+#else
+                                    "SDL, glslang, toml++, Dear ImGui",
+#endif
+                                    "xemu, Cxbx-Reloaded",
                                     // the contributors, by what they brought (git shortlog)
                                     "datfooldive", "bramaudi", "zetaxlinux"};
 
@@ -983,6 +988,13 @@ void PaceFrame() {
 }
 
 const rows::Row* rows::Page(int page, size_t* count) {
+#ifdef XBE_UWP
+    // no touch screen and no keyboard bindings on the Xbox (uwp/input_uwp.cpp has fixed keys): CONTROLS is the pad's
+    if (page == kTouchPage || page == kKeyboardPage) {
+        *count = 0;
+        return nullptr;
+    }
+#endif
     if (page == kKeyboardPage) {
         *count = InputRows().size();
         return InputRows().data();

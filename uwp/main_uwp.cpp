@@ -433,7 +433,7 @@ void InitGameUi() {
 
 void Boot() {
     if (const char* flag = "perf"; std::filesystem::exists(app::ExeDir() / flag))
-        SetEnvironmentVariableW(L"XBE_PERF", L"1");
+        _putenv_s("XBE_PERF", "1");  // the CRT's copy, which diag::Perf's getenv reads (SetEnvironmentVariable's is not)
     std::error_code ec;
     std::filesystem::create_directories(app::ExeDir() / "logs", ec);
     logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
@@ -507,19 +507,36 @@ struct App : winrt::implements<App, wac::IFrameworkViewSource, wac::IFrameworkVi
             [](const wf::IInspectable&, const wuc::BackRequestedEventArgs& e) { e.Handled(true); });
         window.SizeChanged([](const wuc::CoreWindow&, const wuc::WindowSizeChangedEventArgs&) { UpdateSizes(); });
         window.VisibilityChanged(
-            [](const wuc::CoreWindow&, const wuc::VisibilityChangedEventArgs& e) { SetVisible(e.Visible()); });
+            [](const wuc::CoreWindow&, const wuc::VisibilityChangedEventArgs& e) {
+                if (!e.Visible()) uwp::ClearKeys();  // a key let go elsewhere never comes back up
+                SetVisible(e.Visible());
+            });
         window.Closed([](const wuc::CoreWindow&, const wuc::CoreWindowEventArgs&) {
             g_closing = true;
             g_visible_cv.notify_all();
         });
         window.KeyDown([](const wuc::CoreWindow&, const wuc::KeyEventArgs& e) {
+            uwp::KeyEvent(uint32_t(e.VirtualKey()), true);
             std::lock_guard lock(app::UiLock());
             uwp::UiKeyEvent(uint32_t(e.VirtualKey()), true);
         });
         window.KeyUp([](const wuc::CoreWindow&, const wuc::KeyEventArgs& e) {
+            uwp::KeyEvent(uint32_t(e.VirtualKey()), false);
             std::lock_guard lock(app::UiLock());
             uwp::UiKeyEvent(uint32_t(e.VirtualKey()), false);
         });
+        // F10 and Alt are system keys: they come as accelerator keys, never as KeyDown / KeyUp
+        window.Dispatcher().AcceleratorKeyActivated(
+            [](const wuc::CoreDispatcher&, const wuc::AcceleratorKeyEventArgs& e) {
+                auto type = e.EventType();
+                bool down = type == wuc::CoreAcceleratorKeyEventType::SystemKeyDown;
+                if (!down && type != wuc::CoreAcceleratorKeyEventType::SystemKeyUp) return;
+                uint32_t vk = uint32_t(e.VirtualKey());
+                uwp::KeyEvent(vk, down);
+                std::lock_guard lock(app::UiLock());
+                uwp::UiKeyEvent(vk, down);
+                e.Handled(true);
+            });
         window.CharacterReceived([](const wuc::CoreWindow&, const wuc::CharacterReceivedEventArgs& e) {
             std::lock_guard lock(app::UiLock());
             uwp::UiCharEvent(e.KeyCode());
