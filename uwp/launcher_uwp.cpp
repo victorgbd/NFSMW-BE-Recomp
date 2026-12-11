@@ -528,23 +528,30 @@ private:
 };
 
 // Direct3D 12, the launcher's first renderer: on the Xbox One it drew black frames and the GPU hung (kept for later)
+#include "xenia/xe_drawer.inc"
+
 class Renderer12 final : public Renderer {
 public:
     static constexpr int kFrames = 3;  // as the 360 port's presenter
 
-    // tests, words in LocalState\launcher_d3d12: "mapped" keeps ImGui's buffers mapped, "sync" waits for the GPU after
-    // every frame, "ring" keeps the descriptors in a CPU heap and copies them each frame to the back buffer's own part of
-    // the shader visible heap (as the game's backend and the 360 port's drawer do)
-    explicit Renderer12(const std::string& tests)
+    // the launcher's renderer: ImGui drawn by the 360 port's drawer (uwp/xenia/xe_drawer.inc). ImGui's own DX12 backend
+    // drew about 32 frames of every 256 black on the One and is kept for tests, words in LocalState\launcher_d3d12
+    // (`diag`, the file there, also reads rows of every frame back to log black ones): "imgui" takes that backend, and
+    // with it "mapped" keeps its buffers mapped, "sync" waits for the GPU after every frame, "ring" keeps the descriptors
+    // in a CPU heap and copies them each frame to the back buffer's own part of the shader visible heap, "warm",
+    // "jitter", "sampler", "sm51", "o3"; none of those cleared the black frames
+    Renderer12(const std::string& tests, bool diag)
         : sync_(tests.find("sync") != std::string::npos), ring_(tests.find("ring") != std::string::npos),
-          warm_(tests.find("warm") != std::string::npos), jitter_(tests.find("jitter") != std::string::npos) {
+          warm_(tests.find("warm") != std::string::npos), jitter_(tests.find("jitter") != std::string::npos),
+          xenia_(tests.find("imgui") == std::string::npos), diag_(diag) {
         g_imgui_uwp_keep_mapped = tests.find("mapped") != std::string::npos;
         g_imgui_uwp_heap_sampler = tests.find("sampler") != std::string::npos;
         g_imgui_uwp_sm51 = tests.find("sm51") != std::string::npos;
         g_imgui_uwp_o3 = tests.find("o3") != std::string::npos;
-        LOGR("launcher: Direct3D 12 tests:%s%s%s%s%s%s%s%s", g_imgui_uwp_keep_mapped ? " mapped" : "",
-             sync_ ? " sync" : "", ring_ ? " ring" : "", warm_ ? " warm" : "", jitter_ ? " jitter" : "",
-             g_imgui_uwp_heap_sampler ? " sampler" : "", g_imgui_uwp_sm51 ? " sm51" : "", g_imgui_uwp_o3 ? " o3" : "");
+        LOGR("launcher: Direct3D 12, %s%s%s%s%s%s%s%s%s%s", xenia_ ? "the 360 port's drawer" : "ImGui's DX12 backend",
+             diag_ ? ", frames read back" : "", g_imgui_uwp_keep_mapped ? " mapped" : "", sync_ ? " sync" : "",
+             ring_ ? " ring" : "", warm_ ? " warm" : "", jitter_ ? " jitter" : "", g_imgui_uwp_heap_sampler ? " sampler" : "",
+             g_imgui_uwp_sm51 ? " sm51" : "", g_imgui_uwp_o3 ? " o3" : "");
     }
     ~Renderer12() override {
         g_imgui_uwp_keep_mapped = g_imgui_uwp_heap_sampler = g_imgui_uwp_sm51 = g_imgui_uwp_o3 = false;
@@ -605,6 +612,11 @@ public:
         dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         event_ = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
         Views();
+        if (xenia_) {
+            ImGui::GetIO().BackendRendererName = "xenia_immediate_drawer_d3d12";
+            ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+            return xe_.Init(dev_.Get(), kFrames, no_zero_);
+        }
         // the font's view where the images' go; its texture id, as theirs, names the slot in the first part
         ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, srv_.Get(), SlotCpu(0),
                             srv_->GetGPUDescriptorHandleForHeapStart());
@@ -613,6 +625,18 @@ public:
 
     // the device objects made here, not inside NewFrame, to log whether the shaders compiled (a test's shader model)
     void NewFrame() override {
+        if (xenia_) {
+            // the font atlas as rex's ImGuiDrawer makes it: linear, repeat
+            if (!xe_.HasTexture(0)) {
+                ImGuiIO& io = ImGui::GetIO();
+                unsigned char* px = nullptr;
+                int fw = 0, fh = 0;
+                io.Fonts->GetTexDataAsRGBA32(&px, &fw, &fh);
+                io.Fonts->SetTexID(xe_.SetTexture(0, uint32_t(fw), uint32_t(fh), px, XeDrawer::kLinearRepeat));
+                LOGR("launcher: xenia drawer font atlas %dx%d", fw, fh);
+            }
+            return;
+        }
         if (!objects_) {
             objects_ = true;
             LOGR("launcher: Direct3D 12 device objects %s", ImGui_ImplDX12_CreateDeviceObjects() ? "made" : "FAILED");
@@ -620,6 +644,10 @@ public:
         ImGui_ImplDX12_NewFrame();
     }
     void InvalidateFonts() override {
+        if (xenia_) {
+            xe_.DropTexture(0);
+            return;
+        }
         ImGui_ImplDX12_InvalidateDeviceObjects();
         objects_ = false;
     }
@@ -627,6 +655,7 @@ public:
     // into descriptor slot 1 or 2
     ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) override {
         if (!dev_ || slot < 1 || slot >= kSlots || rgba.size() < size_t(w) * h * 4) return ImTextureID(0);
+        if (xenia_) return xe_.SetTexture(slot, w, h, rgba.data(), XeDrawer::kLinearClamp);
         D3D12_HEAP_PROPERTIES dp{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC td{};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -687,7 +716,7 @@ public:
         Resize();
         uint32_t i = swap_->GetCurrentBackBufferIndex();
         Wait(frame_fence_[i]);
-        CheckReadback(i);
+        if (diag_) CheckReadback(i);
         alloc_[i]->Reset();
         cl_->Reset(alloc_[i].Get(), nullptr);
         Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -696,25 +725,35 @@ public:
         const float black[4] = {0, 0, 0, 1};
         cl_->ClearRenderTargetView(rt, black, 0, nullptr);
         cl_->OMSetRenderTargets(1, &rt, FALSE, nullptr);
-        ID3D12DescriptorHeap* heaps[] = {srv_.Get()};
-        cl_->SetDescriptorHeaps(1, heaps);
-        NoteTextures();
-        if (ring_) RingDescriptors(i);
+        if (!xenia_) {
+            ID3D12DescriptorHeap* heaps[] = {srv_.Get()};
+            cl_->SetDescriptorHeaps(1, heaps);
+            NoteTextures();
+            if (ring_) RingDescriptors(i);
+        }
         // "jitter": the projection's root constants a thousandth of a pixel apart every other frame, so no two frames in
         // a row hand the driver the same values
         if (jitter_)
             if (ImDrawData* dd = ImGui::GetDrawData()) dd->DisplayPos.x = (rb_frames_ & 1) ? 0.001f : 0.0f;
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
-        Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        CopyRows(i);
-        Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        if (xenia_)
+            xe_.Render(ImGui::GetDrawData(), cl_.Get(), i, w_, h_);
+        else
+            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
+        if (diag_) {
+            Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            CopyRows(i);
+            Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        } else {
+            Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+            rb_frames_++;
+        }
         cl_->Close();
         ID3D12CommandList* lists[] = {cl_.Get()};
         queue_->ExecuteCommandLists(1, lists);
         // a sync interval of 1: the 360 port's (none, tearing allowed) left the black flashes as they were, and in the
         // game it hung the One's GPU at a present
         // "warm": the first 300 frames drawn and read back but not presented (the same back buffer, one at a time)
-        bool hold = warm_ && rb_frames_ <= 300;
+        bool hold = diag_ && warm_ && rb_frames_ <= 300;
         HRESULT hr = hold ? S_OK : swap_->Present(1, 0);
         queue_->Signal(fence_.Get(), ++value_);
         frame_fence_[i] = value_;
@@ -921,7 +960,13 @@ public:
     void Shutdown() override {
         if (!dev_) return;
         Wait(value_);
-        ImGui_ImplDX12_Shutdown();
+        if (xenia_) {
+            xe_.Shutdown();
+            ImGui::GetIO().BackendRendererName = nullptr;
+            ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+        } else {
+            ImGui_ImplDX12_Shutdown();
+        }
         ImGui_UwpReleaseSampler();
         for (auto& t : textures_) t.Reset();
         for (auto& r : rb_) r.Reset();
@@ -1011,19 +1056,29 @@ private:
     uint64_t value_ = 0, frame_fence_[kFrames] = {};
     uint32_t rtv_inc_ = 0, srv_inc_ = 0;
     bool objects_ = false;
-    bool sync_ = false, ring_ = false, warm_ = false, jitter_ = false;
+    bool sync_ = false, ring_ = false, warm_ = false, jitter_ = false, xenia_ = true, diag_ = false;
+    XeDrawer xe_;
 };
 
+// the words of LocalState\launcher_d3d12, for the tests that are the launcher's own ("stay": no count to the game)
+std::string g_launcher_tests;
+
+// Direct3D 12 with the 360 port's drawer; Direct3D 11 when a file launcher_d3d11 is in LocalState, or when 12 does not
+// start (Run): an app, not a game, in Dev Home gets no D3D12 device
 std::unique_ptr<Renderer> MakeRenderer() {
     std::error_code ec;
-    fs::path flag = uwp::LocalState() / "launcher_d3d12";
-    if (fs::exists(flag, ec)) {
-        LOGR("launcher: Direct3D 12 (LocalState\\launcher_d3d12)");
-        std::ifstream f(flag);
-        std::string tests((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        return std::make_unique<Renderer12>(tests);
+    if (fs::exists(uwp::LocalState() / "launcher_d3d11", ec)) {
+        LOGR("launcher: Direct3D 11 (LocalState\\launcher_d3d11)");
+        return std::make_unique<Renderer11>();
     }
-    return std::make_unique<Renderer11>();
+    fs::path flag = uwp::LocalState() / "launcher_d3d12";
+    bool tests_file = fs::exists(flag, ec);
+    if (tests_file) {
+        std::ifstream f(flag);
+        g_launcher_tests.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        LOGR("launcher: tests (LocalState\\launcher_d3d12): %s", g_launcher_tests.c_str());
+    }
+    return std::make_unique<Renderer12>(g_launcher_tests, tests_file);
 }
 
 // ---------------------------------------------------------------- the game check
@@ -1304,7 +1359,14 @@ public:
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.BackendPlatformName = "uwp_launcher";
         LoadFonts();
-        if (!renderer_->Init()) {
+        bool made = renderer_->Init();
+        if (!made && !dynamic_cast<Renderer11*>(renderer_.get())) {
+            LOGR("launcher: Direct3D 12 did not start; Direct3D 11 instead");
+            renderer_->Shutdown();
+            renderer_ = std::make_unique<Renderer11>();
+            made = renderer_->Init();
+        }
+        if (!made) {
             LOGE("launcher: no renderer; starting the remembered game, if any");
             renderer_->Shutdown();
             ImGui::DestroyContext();
@@ -1555,6 +1617,8 @@ private:
             boot_done_ = true;
             if (check_ == Check::Good && direct_ && !auto_picked_ && !count_cancelled_)
                 count_from_ = std::chrono::steady_clock::now();
+                // "stay": the launcher left on screen for a renderer's test, whatever the direct start says
+                if (g_launcher_tests.find("stay") != std::string::npos) count_cancelled_ = true;
         });
     }
 
