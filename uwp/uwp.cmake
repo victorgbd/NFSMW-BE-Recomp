@@ -33,10 +33,25 @@ string(REPLACE "IID_PPV_ARGS(&fr->IndexBuffer)) < 0)" "IID_PPV_ARGS(&fr->IndexBu
 # PC ignores but a driver that flushes the CPU's caches by it may not (the 360 port's drawer and the game's backend keep
 # their upload memory mapped and never say so)
 string(REPLACE "fr->VertexBuffer->Unmap(0, &range);"
-       "{ D3D12_RANGE w = { 0, (SIZE_T)((char*)vtx_dst - (char*)vtx_resource) }; fr->VertexBuffer->Unmap(0, &w); }"
+       "if (!g_imgui_uwp_keep_mapped) { D3D12_RANGE w = { 0, (SIZE_T)((char*)vtx_dst - (char*)vtx_resource) }; fr->VertexBuffer->Unmap(0, &w); }"
        IMGUI_DX12 "${IMGUI_DX12}")
 string(REPLACE "fr->IndexBuffer->Unmap(0, &range);"
-       "{ D3D12_RANGE w = { 0, (SIZE_T)((char*)idx_dst - (char*)idx_resource) }; fr->IndexBuffer->Unmap(0, &w); }"
+       "if (!g_imgui_uwp_keep_mapped) { D3D12_RANGE w = { 0, (SIZE_T)((char*)idx_dst - (char*)idx_resource) }; fr->IndexBuffer->Unmap(0, &w); }"
+       IMGUI_DX12 "${IMGUI_DX12}")
+# the launcher's D3D12 test "sampler": a sampler table in place of the static sampler (uwp/imgui_dx12_uwp.inc)
+string(REPLACE "D3D12_ROOT_PARAMETER param[2] = {};"
+       "D3D12_ROOT_PARAMETER param[3] = {}; D3D12_DESCRIPTOR_RANGE smpRange = {};
+        smpRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; smpRange.NumDescriptors = 1;
+        param[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; param[2].DescriptorTable.NumDescriptorRanges = 1;
+        param[2].DescriptorTable.pDescriptorRanges = &smpRange; param[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "desc.NumParameters = _countof(param);" "desc.NumParameters = g_imgui_uwp_heap_sampler ? 3 : 2;"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "desc.NumStaticSamplers = 1;" "desc.NumStaticSamplers = g_imgui_uwp_heap_sampler ? 0 : 1;"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "ctx->SetGraphicsRoot32BitConstants(0, 16, &vertex_constant_buffer, 0);"
+       "ctx->SetGraphicsRoot32BitConstants(0, 16, &vertex_constant_buffer, 0);
+    ImGui_UwpBindSampler(ctx, bd->pd3dDevice, bd->pd3dSrvDescHeap);"
        IMGUI_DX12 "${IMGUI_DX12}")
 set(IMGUI_DX12_UWP ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_dx12_uwp.cpp)
 set(IMGUI_DX12_OLD "")

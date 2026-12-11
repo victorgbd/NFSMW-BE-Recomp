@@ -82,6 +82,8 @@ namespace wf = winrt::Windows::Foundation;
 namespace uwp {
 void FeedPadAsKeys(ImGuiIO& io, bool hold_off);  // ui_uwp.cpp
 }
+extern bool g_imgui_uwp_keep_mapped, g_imgui_uwp_heap_sampler;  // uwp/imgui_dx12_uwp.inc
+void ImGui_UwpReleaseSampler();
 
 namespace {
 
@@ -530,6 +532,20 @@ class Renderer12 final : public Renderer {
 public:
     static constexpr int kFrames = 3;  // as the 360 port's presenter
 
+    // tests, words in LocalState\launcher_d3d12: "mapped" keeps ImGui's buffers mapped, "sync" waits for the GPU after
+    // every frame, "ring" keeps the descriptors in a CPU heap and copies them each frame to the back buffer's own part of
+    // the shader visible heap (as the game's backend and the 360 port's drawer do)
+    explicit Renderer12(const std::string& tests)
+        : sync_(tests.find("sync") != std::string::npos), ring_(tests.find("ring") != std::string::npos),
+          warm_(tests.find("warm") != std::string::npos), jitter_(tests.find("jitter") != std::string::npos) {
+        g_imgui_uwp_keep_mapped = tests.find("mapped") != std::string::npos;
+        g_imgui_uwp_heap_sampler = tests.find("sampler") != std::string::npos;
+        LOGR("launcher: Direct3D 12 tests:%s%s%s%s%s%s", g_imgui_uwp_keep_mapped ? " mapped" : "", sync_ ? " sync" : "",
+             ring_ ? " ring" : "", warm_ ? " warm" : "", jitter_ ? " jitter" : "",
+             g_imgui_uwp_heap_sampler ? " sampler" : "");
+    }
+    ~Renderer12() override { g_imgui_uwp_keep_mapped = g_imgui_uwp_heap_sampler = false; }
+
     bool Init() override {
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
         if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev_)))) return false;
@@ -571,9 +587,13 @@ public:
         D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         dev_->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtv_));
         rtv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, UINT(kSlots * (ring_ ? kFrames : 1)),
                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_));
+        if (ring_) {
+            D3D12_DESCRIPTOR_HEAP_DESC cd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+            dev_->CreateDescriptorHeap(&cd, IID_PPV_ARGS(&cpu_));
+        }
         srv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         for (auto& a : alloc_) dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
         dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc_[0].Get(), nullptr, IID_PPV_ARGS(&cl_));
@@ -581,8 +601,9 @@ public:
         dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         event_ = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
         Views();
-        ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, srv_.Get(),
-                            srv_->GetCPUDescriptorHandleForHeapStart(), srv_->GetGPUDescriptorHandleForHeapStart());
+        // the font's view where the images' go; its texture id, as theirs, names the slot in the first part
+        ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, srv_.Get(), SlotCpu(0),
+                            srv_->GetGPUDescriptorHandleForHeapStart());
         return true;
     }
 
@@ -641,9 +662,7 @@ public:
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.Texture2D.MipLevels = 1;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_->GetCPUDescriptorHandleForHeapStart();
-        cpu.ptr += size_t(slot) * srv_inc_;
-        dev_->CreateShaderResourceView(tex.Get(), &sv, cpu);
+        dev_->CreateShaderResourceView(tex.Get(), &sv, SlotCpu(slot));
         textures_[slot] = tex;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = srv_->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += UINT64(slot) * srv_inc_;
@@ -665,6 +684,12 @@ public:
         cl_->OMSetRenderTargets(1, &rt, FALSE, nullptr);
         ID3D12DescriptorHeap* heaps[] = {srv_.Get()};
         cl_->SetDescriptorHeaps(1, heaps);
+        NoteTextures();
+        if (ring_) RingDescriptors(i);
+        // "jitter": the projection's root constants a thousandth of a pixel apart every other frame, so no two frames in
+        // a row hand the driver the same values
+        if (jitter_)
+            if (ImDrawData* dd = ImGui::GetDrawData()) dd->DisplayPos.x = (rb_frames_ & 1) ? 0.001f : 0.0f;
         ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
         Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         CopyRows(i);
@@ -674,9 +699,13 @@ public:
         queue_->ExecuteCommandLists(1, lists);
         // a sync interval of 1: the 360 port's (none, tearing allowed) left the black flashes as they were, and in the
         // game it hung the One's GPU at a present
-        HRESULT hr = swap_->Present(1, 0);
+        // "warm": the first 300 frames drawn and read back but not presented (the same back buffer, one at a time)
+        bool hold = warm_ && rb_frames_ <= 300;
+        HRESULT hr = hold ? S_OK : swap_->Present(1, 0);
         queue_->Signal(fence_.Get(), ++value_);
         frame_fence_[i] = value_;
+        if (sync_ || hold) Wait(value_);
+        if (hold) CheckReadback(i);
         // for the log: the console showed its splash colour between the launcher's frames
         if (hr != S_OK && bad_presents_++ < 8)
             LOGR("launcher: Present %08lX (device %08lX)", (unsigned long)hr, (unsigned long)dev_->GetDeviceRemovedReason());
@@ -703,6 +732,93 @@ public:
             second_ = now;
         }
     }
+
+    // the One's black flashes: which descriptor slot each draw reads, logged the first time one is read (an image's or
+    // the font atlas's) and when a draw reads none of the three
+    void NoteTextures() {
+        ImDrawData* dd = ImGui::GetDrawData();
+        if (!dd) return;
+        uint64_t base = srv_->GetGPUDescriptorHandleForHeapStart().ptr;
+        int cmds = 0;
+        for (int n = 0; n < dd->CmdListsCount; n++) {
+            for (const ImDrawCmd& c : dd->CmdLists[n]->CmdBuffer) {
+                if (c.UserCallback) {
+                    if (tex_logs_ < 40) {
+                        tex_logs_++;
+                        LOGR("launcher: frame %llu: a draw callback", (unsigned long long)(rb_frames_ + 1));
+                    }
+                    continue;
+                }
+                cmds++;
+                uint64_t id = uint64_t(c.GetTexID());
+                int slot = id >= base && srv_inc_ ? int((id - base) / srv_inc_) : -1;
+                bool bad = slot < 0 || slot >= kSlots || (id - base) % srv_inc_;
+                if ((bad || !(seen_slots_ & (1u << slot))) && tex_logs_ < 40) {
+                    tex_logs_++;
+                    LOGR("launcher: frame %llu: list %d reads %s %llX (%u elements)", (unsigned long long)(rb_frames_ + 1),
+                         n, bad ? "NO SLOT" : "slot", bad ? (unsigned long long)id : (unsigned long long)slot,
+                         c.ElemCount);
+                }
+                if (!bad) seen_slots_ |= 1u << slot;
+            }
+        }
+        // what the CPU hands the GPU about the black frames: the vertices' reach and their colours' alpha
+        uint64_t f = rb_frames_ + 1;
+        if ((f <= 35 || (f >= 250 && f <= 290)) && vtx_logs_ < 90) {
+            vtx_logs_++;
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            uint32_t amax = 0, amin = 255;
+            for (int n = 0; n < dd->CmdListsCount; n++)
+                for (const ImDrawVert& v : dd->CmdLists[n]->VtxBuffer) {
+                    x0 = std::min(x0, v.pos.x), x1 = std::max(x1, v.pos.x);
+                    y0 = std::min(y0, v.pos.y), y1 = std::max(y1, v.pos.y);
+                    amax = std::max<uint32_t>(amax, v.col >> 24), amin = std::min<uint32_t>(amin, v.col >> 24);
+                }
+            // the draws' clip rectangles: the backend skips a draw whose rectangle is empty
+            int empty = 0;
+            float cw = 0, ch = 0;
+            for (int n = 0; n < dd->CmdListsCount; n++)
+                for (const ImDrawCmd& c : dd->CmdLists[n]->CmdBuffer) {
+                    float w = c.ClipRect.z - c.ClipRect.x, h = c.ClipRect.w - c.ClipRect.y;
+                    if (w <= 0 || h <= 0) empty++;
+                    cw = std::max(cw, w), ch = std::max(ch, h);
+                }
+            LOGR("launcher: frame %llu data: display %.0fx%.0f at %.0f,%.0f scale %.1f; vertices x %.0f..%.0f y %.0f..%.0f, "
+                 "alpha %u..%u; %d draws, %d clipped away, largest clip %.0fx%.0f",
+                 (unsigned long long)f, dd->DisplaySize.x, dd->DisplaySize.y, dd->DisplayPos.x, dd->DisplayPos.y,
+                 dd->FramebufferScale.x, x0, x1, y0, y1, amin, amax, cmds, empty, cw, ch);
+        }
+        if (cmds != last_cmds_ && tex_logs_ < 40 && rb_frames_ < 400) {
+            tex_logs_++;
+            LOGR("launcher: frame %llu: %d draws in %d lists (%d vertices)", (unsigned long long)(rb_frames_ + 1), cmds,
+                 dd->CmdListsCount, dd->TotalVtxCount);
+        }
+        last_cmds_ = cmds;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE SlotCpu(int slot) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = (ring_ ? cpu_ : srv_)->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += size_t(slot) * srv_inc_;
+        return h;
+    }
+    // the views copied to back buffer i's part of the heap, and the draws pointed at them
+    void RingDescriptors(uint32_t i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = srv_->GetCPUDescriptorHandleForHeapStart();
+        dst.ptr += size_t(i) * kSlots * srv_inc_;
+        dev_->CopyDescriptorsSimple(kSlots, dst, cpu_->GetCPUDescriptorHandleForHeapStart(),
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ImDrawData* dd = ImGui::GetDrawData();
+        if (!dd) return;
+        uint64_t base = srv_->GetGPUDescriptorHandleForHeapStart().ptr;
+        for (int n = 0; n < dd->CmdListsCount; n++)
+            for (ImDrawCmd& c : dd->CmdLists[n]->CmdBuffer) {
+                uint64_t id = uint64_t(c.TextureId);
+                if (id < base || id >= base + uint64_t(kSlots) * srv_inc_) continue;
+                c.TextureId = ImTextureID(id + uint64_t(i) * kSlots * srv_inc_);
+            }
+    }
+
+    uint32_t seen_slots_ = 0;
+    int tex_logs_ = 0, last_cmds_ = -1, vtx_logs_ = 0;
 
     // the One's black flashes: rows of every presented frame read back, so the log tells a black frame the
     // launcher made from a picture the console or the TV blanked
@@ -750,7 +866,7 @@ public:
         D3D12_RANGE rr{0, SIZE_T(rb_size_[i])};
         if (FAILED(rb_[i]->Map(0, &rr, reinterpret_cast<void**>(&p)))) return;
         uint64_t sum = 0, n = 0;
-        uint32_t brightest = 0;
+        uint32_t brightest = 0, alpha_min = 255, alpha_max = 0;
         for (int r = 0; r < kRows; r++)
             for (uint32_t x = 0; x < w_; x += 4) {
                 const uint8_t* px = p + size_t(RowPitch()) * r + size_t(x) * 4;
@@ -758,6 +874,8 @@ public:
                 sum += v;
                 n++;
                 brightest = std::max(brightest, v);
+                alpha_min = std::min<uint32_t>(alpha_min, px[3]);
+                alpha_max = std::max<uint32_t>(alpha_max, px[3]);
             }
         D3D12_RANGE none{0, 0};
         rb_[i]->Unmap(0, &none);
@@ -773,11 +891,12 @@ public:
             rb_logs_++;
             double ms = std::chrono::duration<double, std::milli>(now - rb_since_).count();
             if (black)
-                LOGR("launcher: frame %llu presented BLACK (mean %.1f; %d lists, %d vertices), after %.0f ms of picture",
-                     (unsigned long long)rb_frame_[i], mean, rb_lists_[i], rb_vtx_[i], ms);
+                LOGR("launcher: frame %llu presented BLACK (mean %.1f, alpha %u to %u; %d lists, %d vertices), after %.0f ms "
+                     "of picture",
+                     (unsigned long long)rb_frame_[i], mean, alpha_min, alpha_max, rb_lists_[i], rb_vtx_[i], ms);
             else
-                LOGR("launcher: frame %llu has its picture again (mean %.1f), after %.0f ms black",
-                     (unsigned long long)rb_frame_[i], mean, ms);
+                LOGR("launcher: frame %llu has its picture again (mean %.1f, alpha %u to %u), after %.0f ms black",
+                     (unsigned long long)rb_frame_[i], mean, alpha_min, alpha_max, ms);
             rb_black_ = black;
             rb_since_ = now;
         }
@@ -789,6 +908,7 @@ public:
         if (!dev_) return;
         Wait(value_);
         ImGui_ImplDX12_Shutdown();
+        ImGui_UwpReleaseSampler();
         for (auto& t : textures_) t.Reset();
         for (auto& r : rb_) r.Reset();
         for (auto& b : bb_) b.Reset();
@@ -797,6 +917,7 @@ public:
         for (auto& a : alloc_) a.Reset();
         rtv_.Reset();
         srv_.Reset();
+        cpu_.Reset();
         fence_.Reset();
         queue_.Reset();
         dev_.Reset();
@@ -857,7 +978,7 @@ private:
     ComPtr<ID3D12Device> dev_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<IDXGISwapChain3> swap_;
-    ComPtr<ID3D12DescriptorHeap> rtv_, srv_;
+    ComPtr<ID3D12DescriptorHeap> rtv_, srv_, cpu_;
     ComPtr<ID3D12CommandAllocator> alloc_[kFrames];
     ComPtr<ID3D12GraphicsCommandList> cl_;
     ComPtr<ID3D12Resource> bb_[kFrames];
@@ -875,13 +996,17 @@ private:
     HANDLE event_ = nullptr;
     uint64_t value_ = 0, frame_fence_[kFrames] = {};
     uint32_t rtv_inc_ = 0, srv_inc_ = 0;
+    bool sync_ = false, ring_ = false, warm_ = false, jitter_ = false;
 };
 
 std::unique_ptr<Renderer> MakeRenderer() {
     std::error_code ec;
-    if (fs::exists(uwp::LocalState() / "launcher_d3d12", ec)) {
+    fs::path flag = uwp::LocalState() / "launcher_d3d12";
+    if (fs::exists(flag, ec)) {
         LOGR("launcher: Direct3D 12 (LocalState\\launcher_d3d12)");
-        return std::make_unique<Renderer12>();
+        std::ifstream f(flag);
+        std::string tests((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return std::make_unique<Renderer12>(tests);
     }
     return std::make_unique<Renderer11>();
 }
