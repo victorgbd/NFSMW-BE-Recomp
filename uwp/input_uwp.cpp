@@ -17,11 +17,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 
 #include "app/app.h"
 #include "common/menu.h"
@@ -255,7 +261,11 @@ Pad Build(const std::array<float, kCodes>& v, const std::array<int, kPadCount>& 
 
 }  // namespace
 
-void Init() { (void)uwp::ReadPad(0); }
+void StartRemotePad();
+void Init() {
+    (void)uwp::ReadPad(0);
+    StartRemotePad();
+}
 
 Pad Poll(int port) {
     uwp::RawPad r = uwp::ReadPad(port);
@@ -397,8 +407,149 @@ int16_t Axis(uint32_t minus, uint32_t plus) {
 
 }  // namespace
 
+// ---- the remote pad, for testing on a console no one is holding: with a file pad_remote in LocalState at boot, a
+// thread takes the lines of LocalState\pad_cmd (put there through the Device Portal) as steps for port 0's pad, one
+// after another, and deletes the file:
+//   A B X Y WHITE BLACK LT RT UP DOWN LEFT RIGHT START BACK LS RS   a tap (120 ms pressed, 280 ms released)
+//   HOLD <inputs> <ms>     inputs held, comma separated: names as above, or LX/LY/RX/RY=<-1..1>
+//   WAIT <ms>
+//   CLEAR                  the steps not done yet dropped
+namespace {
+
+struct RemoteStep {
+    uint16_t buttons = 0;
+    uint8_t analog[8] = {};
+    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+    int ms = 0;
+    std::string text;
+};
+
+std::mutex g_remote_lock;
+std::deque<RemoteStep> g_remote;
+std::chrono::steady_clock::time_point g_remote_until{};
+RemoteStep g_remote_now;
+bool g_remote_active = false;
+
+bool RemoteInput(const std::string& name, RemoteStep& st) {
+    static const char* const kAnalog[8] = {"A", "B", "X", "Y", "BLACK", "WHITE", "LT", "RT"};
+    static const char* const kButtons[8] = {"UP", "DOWN", "LEFT", "RIGHT", "START", "BACK", "LS", "RS"};
+    for (int i = 0; i < 8; i++) {
+        if (name == kAnalog[i]) {
+            st.analog[i] = 255;
+            return true;
+        }
+        if (name == kButtons[i]) {
+            st.buttons |= uint16_t(1u << i);
+            return true;
+        }
+    }
+    size_t eq = name.find('=');
+    if (eq == std::string::npos) return false;
+    float v = std::clamp(std::strtof(name.c_str() + eq + 1, nullptr), -1.0f, 1.0f);
+    int16_t a = int16_t(std::lround(v * 32767.0f));
+    std::string axis = name.substr(0, eq);
+    if (axis == "LX") st.lx = a;
+    else if (axis == "LY") st.ly = a;
+    else if (axis == "RX") st.rx = a;
+    else if (axis == "RY") st.ry = a;
+    else return false;
+    return true;
+}
+
+void RemoteLine(std::string line) {
+    for (char& c : line) c = char(toupper((unsigned char)c));
+    std::istringstream in(line);
+    std::string verb;
+    if (!(in >> verb)) return;
+    std::lock_guard lock(g_remote_lock);
+    if (verb == "CLEAR") {
+        g_remote.clear();
+        return;
+    }
+    RemoteStep st;
+    st.text = line;
+    if (verb == "WAIT") {
+        in >> st.ms;
+        g_remote.push_back(st);
+        return;
+    }
+    if (verb == "HOLD") {
+        std::string inputs;
+        in >> inputs >> st.ms;
+        std::istringstream list(inputs);
+        for (std::string one; std::getline(list, one, ',');)
+            if (!RemoteInput(one, st)) LOGR("pad: remote: what is %s?", one.c_str());
+        g_remote.push_back(st);
+        return;
+    }
+    if (!RemoteInput(verb, st)) {
+        LOGR("pad: remote: what is %s?", verb.c_str());
+        return;
+    }
+    st.ms = 120;
+    g_remote.push_back(st);
+    RemoteStep gap;
+    gap.ms = 280;
+    g_remote.push_back(gap);
+}
+
+void RemoteThread() {
+    std::filesystem::path cmd = uwp::LocalState() / "pad_cmd";
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::error_code ec;
+        if (!std::filesystem::exists(cmd, ec)) continue;
+        std::string all;
+        {
+            std::ifstream f(cmd, std::ios::binary);
+            all.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        std::filesystem::remove(cmd, ec);
+        LOGR("pad: remote: %zu bytes of steps", all.size());
+        std::istringstream lines(all);
+        for (std::string line; std::getline(lines, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            RemoteLine(line);
+        }
+    }
+}
+
+// the step in force now, onto the pad
+void RemotePad(Pad& pad) {
+    std::lock_guard lock(g_remote_lock);
+    auto now = std::chrono::steady_clock::now();
+    while (now >= g_remote_until) {
+        if (g_remote.empty()) {
+            g_remote_now = {};
+            return;
+        }
+        g_remote_now = g_remote.front();
+        g_remote.pop_front();
+        g_remote_until = now + std::chrono::milliseconds(g_remote_now.ms);
+        if (!g_remote_now.text.empty()) LOGR("pad: remote: %s", g_remote_now.text.c_str());
+    }
+    const RemoteStep& st = g_remote_now;
+    pad.buttons |= st.buttons;
+    for (int i = 0; i < 8; i++) pad.analog[i] = std::max(pad.analog[i], st.analog[i]);
+    if (st.lx) pad.lx = st.lx;
+    if (st.ly) pad.ly = st.ly;
+    if (st.rx) pad.rx = st.rx;
+    if (st.ry) pad.ry = st.ry;
+}
+
+}  // namespace
+
+void StartRemotePad() {
+    std::error_code ec;
+    if (!std::filesystem::exists(uwp::LocalState() / "pad_remote", ec)) return;
+    g_remote_active = true;
+    LOGR("pad: remote pad on (LocalState\\pad_cmd)");
+    std::thread(RemoteThread).detach();
+}
+
 void ReleaseCursor() { uwp::ClearKeys(); }
 void Keyboard(Pad& pad) {
+    if (g_remote_active) RemotePad(pad);
     for (const KeyButton& k : kKeyButtons) {
         if (!uwp::KeyHeld(k.vk)) continue;
         if (k.analog >= 0)

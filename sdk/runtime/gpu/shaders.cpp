@@ -47,14 +47,14 @@ cbuffer DC : register(b1) {
     float4x4 wvp;
 )";
 const char* kCommonTail = R"(    float4 spread[4];
+    float4 rtshift;
+    float4 vattr[16];
     float4x4 wv;
     float4x4 wvn;
     float4x4 tm[4];
     float4 mat[5];
     float4 amb;
     float4 lt[56];
-    float4 rtshift;
-    float4 vattr[16];
 };
 )";
 
@@ -662,6 +662,24 @@ bool ReadsViewportOffset(const std::vector<uint32_t>& prog) {
         if (constant && !relative && k.f(1, 13, 8) == kViewportOffsetConstant) return true;
     }
     return false;
+}
+
+void ConstantRange(const std::vector<uint32_t>& prog, uint32_t& lo, uint32_t& hi) {
+    lo = 191, hi = 0;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        if (!k.f(1, 21, 4) && !k.f(1, 25, 3)) continue;  // no MAC or ILU op: VertexProgramHlsl writes nothing
+        // Src writes every operand whether the op takes it or not, and one constant serves them all
+        bool constant = k.f(2, 26, 2) == kMuxConstant || k.f(2, 11, 2) == kMuxConstant || k.f(3, 28, 2) == kMuxConstant;
+        if (!constant) continue;
+        if (k.f(3, 1, 1)) {
+            lo = 0, hi = 191;
+            return;
+        }
+        uint32_t cr = std::min<uint32_t>(k.f(1, 13, 8), 191);
+        lo = std::min(lo, cr), hi = std::max(hi, cr);
+    }
+    if (lo > hi) lo = hi = 0;
 }
 
 std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {

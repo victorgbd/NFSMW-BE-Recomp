@@ -337,6 +337,8 @@ std::recursive_mutex& UiLock() {
     return m;
 }
 
+std::atomic<uint64_t> g_pace_ns{0};
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
@@ -351,6 +353,7 @@ void Pace() {
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
     while (clock::now() < next) std::this_thread::yield();
+    g_pace_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - now).count());
 }
 
 namespace {
@@ -433,6 +436,7 @@ void Boot() {
     std::filesystem::create_directories(app::ExeDir() / "logs", ec);
     logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
     LOGR("app: log %s", logx::Path().c_str());
+    uwp::StartProfiler();
     game::Opt().fps_position = 1;  // the performance overlay at the top left, as the 360 port's, until set
     game::Opt().shader_preload = true;  // pipelines made at the start: the One's driver is slow to make them in a race
     app::Load();

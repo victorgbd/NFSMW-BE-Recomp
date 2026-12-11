@@ -84,9 +84,26 @@ constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several fra
 constexpr uint32_t kNoQuery = ~0u;
 
 // perf diagnostic: where a frame's time goes, logged once a second with diag::Perf
-using PerfClock = std::chrono::steady_clock;
+// The perf timers read the clock only while perf is on (diag::Perf, a perf file in LocalState): a dozen reads a draw
+// were a few percent of the One's render thread. Off, now() is the epoch and every lap is 0
+bool g_perf_timing = false;
+struct PerfClock {
+    using duration = std::chrono::steady_clock::duration;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<PerfClock, duration>;
+    static constexpr bool is_steady = true;
+    static time_point now() {
+        return g_perf_timing ? time_point(std::chrono::steady_clock::now().time_since_epoch()) : time_point();
+    }
+};
 double PerfMs(PerfClock::time_point t) {
     return std::chrono::duration<double, std::milli>(PerfClock::now() - t).count();
+}
+// a duration that is logged whether perf is on or not
+using WallClock = std::chrono::steady_clock;
+double WallMs(WallClock::time_point t) {
+    return std::chrono::duration<double, std::milli>(WallClock::now() - t).count();
 }
 struct Perf {
     // milliseconds
@@ -102,6 +119,8 @@ struct Perf {
     double wait = 0;
     double swap = 0;
     double sync = 0;
+    // a draw's phases (Draw's laps)
+    double d_vsc = 0, d_targets = 0, d_vs = 0, d_tex = 0, d_ps = 0, d_pso = 0, d_const = 0, d_views = 0, d_geom = 0;
     // counts and bytes
     uint64_t draws = 0;
     uint64_t verts = 0;
@@ -120,12 +139,22 @@ struct Perf {
     uint64_t shaders = 0;
     uint64_t raw = 0;
     uint64_t lates = 0;
+    uint64_t srv_tables = 0;
 };
 Perf g_perf;
 struct PerfScope {
     double& acc;
     PerfClock::time_point t = PerfClock::now();
     ~PerfScope() { acc += PerfMs(t); }
+};
+// the time since the last lap into acc
+struct PerfLap {
+    PerfClock::time_point t = PerfClock::now();
+    void operator()(double& acc) {
+        PerfClock::time_point n = PerfClock::now();
+        acc += std::chrono::duration<double, std::milli>(n - t).count();
+        t = n;
+    }
 };
 
 // F3 captures only with diag::CaptureDir set
@@ -440,6 +469,10 @@ bool Changed(const Target& t) {
 
 // a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
 bool LatchCpuWrite(Target& t) {
+    // every bind of a target asks: no lock anywhere since the last ask, nothing to look up
+    uint64_t serial = DirtySerial();
+    if (serial == t.serial) return false;
+    t.serial = serial;
     uint64_t e = DirtyEpoch(t.data);
     if (e <= t.epoch) return false;
     t.epoch = e;
@@ -457,6 +490,8 @@ struct Tex {
     uint64_t sig = 0;
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
+    uint64_t dirty = 0, serial = 0;  // DirtyEpoch at the last check, and DirtySerial then
+    uint32_t stable = 0;             // checks in a row that found it unchanged
     uint8_t flags = 0;  // Extension::Decoded's
 };
 
@@ -822,6 +857,40 @@ private:
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
     std::unordered_map<uint64_t, uint32_t> samplers_;
     uint32_t smp_used_ = 0;
+    // the stage views' tables made this frame, by their resources and views: a draw with the same four reuses the
+    // slots, four CreateShaderResourceView calls a draw were a third of the Xbox One's render thread in a race. Freed
+    // resources wait for their frame (garbage), so a pointer names one resource within a frame; the ring's wrap
+    // (srv_wraps_) or a new frame starts the table again
+    std::unordered_map<uint64_t, uint32_t> srv_tables_;
+    uint64_t srv_tables_frame_ = ~0ull, srv_tables_wraps_ = 0, srv_wraps_ = 0;
+    // What the last draw left set on the command list, so the next one sets only what differs (a race frame is about
+    // a thousand draws, most alike). Valid while its epoch is state_epoch_: ForgetState, called by Begin and every
+    // other pass that sets a pipeline, root argument, viewport or blend factor, moves it on. upload_gen_ moves on
+    // when the upload ring starts again, which ends the last constants' place in it
+    uint64_t state_epoch_ = 1, upload_gen_ = 1;
+    void ForgetState() { state_epoch_++; }
+    uint64_t raster_epoch_ = 0, blend_epoch_ = 0, pso_epoch_ = 0, ps_epoch_ = 0, vc_epoch_ = 0, dc_epoch_ = 0,
+             views_epoch_ = 0, smp_epoch_ = 0;
+    uint64_t vc_gen_ = 0, dc_gen_ = 0, views_frame_ = ~0ull, views_wraps_ = 0;
+    uint32_t vc_lo_ = 0, vc_hi_ = 0;  // the registers the bound vertex constants hold, as last_vsc_ has them
+    size_t dc_n_ = 0;                 // the bytes of the bound draw constants, as last_dc_ has them
+    D3D12_VIEWPORT last_vp_{};
+    D3D12_RECT last_scissor_{};
+    float last_bf_[4] = {};
+    UINT last_sref_ = 0;
+    PsoKey last_pso_key_{};
+    ID3D12PipelineState* last_pso_ = nullptr;
+    PixelKey last_pk_{};
+    uint64_t last_pkey_ = 0, last_ph_ = 0;
+    ID3DBlob* last_ps_code_ = nullptr;
+    std::array<std::array<float, 4>, 192> last_vsc_{};
+    DrawConstants last_dc_{};
+    D3D12_GPU_VIRTUAL_ADDRESS last_vc_gpu_ = 0, last_dc_gpu_ = 0;
+    uint8_t last_views_key_[4 * (sizeof(void*) + sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC))] = {};
+    uint32_t last_views_slot_ = 0, last_smp_slot_ = 0;
+    D3D12_SAMPLER_DESC last_sd_[4] = {};  // EnsureStageSamplers' last four and their slots
+    uint32_t last_sd_base_ = 0;
+    bool last_sd_known_ = false;
     std::unordered_map<uint64_t, Target> targets_;
     std::unordered_map<uint32_t, uint64_t> target_used_;  // target address to the frame it was last used
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
@@ -1140,6 +1209,7 @@ void D3D12Backend::CreateGammaLut() {
 
 void D3D12Backend::LoadSettings() {
     scale_ = app::RenderScale(guest_h_);
+    g_perf_timing = diag::Perf();
     ext_ = g_extension.get();
     if (ext_) {
         ext_->Settings();
@@ -1152,6 +1222,7 @@ void D3D12Backend::Begin() {
     cl_->SetDescriptorHeaps(2, heaps);
     cl_->SetGraphicsRootSignature(root_.Get());
     bound_rt_ = bound_ds_ = nullptr;
+    ForgetState();
     StartTimestamp();
 }
 
@@ -1222,7 +1293,9 @@ void D3D12Backend::Submit(bool wait) {
         f.alloc->Reset();
         f.garbage.clear();
         f.used = 0;
+        upload_gen_++;
         f.srv = 0;
+        srv_wraps_++;  // the slots and the freed resources start again: the cached view tables go
         cl_->Reset(f.alloc.Get(), nullptr);
         Begin();
     }
@@ -1240,6 +1313,7 @@ void D3D12Backend::SetFullViewport(uint32_t w, uint32_t h) {
     D3D12_RECT scissor{0, 0, LONG(w), LONG(h)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
+    ForgetState();
 }
 
 // one w x h colour target for a Blit, the draw's bound targets forgotten
@@ -1277,6 +1351,7 @@ uint32_t D3D12Backend::AllocSrvSlots(uint32_t n) {
     if (f.srv + n > per) {
         LOG_FIRST(4, "d3d12: descriptor ring wrapped within a frame");
         f.srv = 0;
+        srv_wraps_++;
     }
     uint32_t i = uint32_t(frame_ % kFrames) * per + f.srv;
     f.srv += n;
@@ -1590,6 +1665,7 @@ uint32_t D3D12Backend::EnsureBlitSamplers() {
         if (smp_used_ + 4 > kSamplerCount) {
             samplers_.clear();
             smp_used_ = 0;
+            last_sd_known_ = false;  // its slots are handed out again
         }
         si = smp_used_;
         smp_used_ += 4;
@@ -1610,6 +1686,7 @@ uint32_t D3D12Backend::EnsureBlitSamplers() {
 // the full screen triangle: cb at b0 and b1, views at srv_slot; without a sampler slot EnsureBlitSamplers gives it
 void D3D12Backend::DrawFullScreen(ID3D12PipelineState* pso, D3D12_GPU_VIRTUAL_ADDRESS cb, uint32_t srv_slot,
                                   std::optional<uint32_t> sampler_slot) {
+    ForgetState();
     cl_->SetPipelineState(pso);
     cl_->SetGraphicsRootConstantBufferView(0, cb);
     cl_->SetGraphicsRootConstantBufferView(1, cb);
@@ -1650,11 +1727,11 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
-    auto started = PerfClock::now();
+    auto started = WallClock::now();
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
     // the render thread waits for it: on the console's Jaguar a run of new shaders froze the picture for a while
-    if (double ms = PerfMs(started); ms >= 100.0) {
+    if (double ms = WallMs(started); ms >= 100.0) {
         static int logged = 0;
         if (logged++ < 32) LOGR("d3d12: %s %016llX took %.0f ms to compile", profile, (unsigned long long)hash, ms);
     }
@@ -1711,7 +1788,7 @@ size_t D3D12Backend::ReadShaderCache(const std::filesystem::path& file, bool* wh
 }
 
 void D3D12Backend::LoadShaderCache() {
-    auto t = PerfClock::now();
+    auto t = WallClock::now();
     size_t seed = 0;
 #ifdef XBE_UWP
     seed = ReadShaderCache(uwp::InstallDir() / "shadercache" / "shaders.bin");
@@ -1733,7 +1810,7 @@ void D3D12Backend::LoadShaderCache() {
         std::fflush(shader_cache_);
     }
     LOGR("d3d12: shader cache: %zu from the package, %zu from %s, %.0f ms%s", seed, own, file.string().c_str(),
-         PerfMs(t), shader_cache_ ? "" : " (not writable)");
+         WallMs(t), shader_cache_ ? "" : " (not writable)");
 }
 
 void D3D12Backend::StoreShader(uint64_t hash, ID3DBlob* code) {
@@ -1830,6 +1907,7 @@ void D3D12Backend::Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3
     if (blend >= 0) {
         float f[4] = {blend, blend, blend, blend};
         cl_->OMSetBlendFactor(f);
+        ForgetState();
     }
     DrawFullScreen(pso, cb.gpu, slot);
     bound_rt_ = bound_ds_ = nullptr;
@@ -1944,7 +2022,8 @@ float D3D12Backend::TargetScale() const {
 // the XDK's screen space offset puts the console's positions half a pixel right and down of the host's, unless a
 // program writes them without c-37; render target reads move back that far (TexUv)
 float D3D12Backend::RenderTargetShift(const State& s, const DrawShaders& sh) const {
-    bool offset = !sh.prog || ReadsViewportOffset(s.vs->program);
+    if (sh.prog && s.vs->reads_vp_offset < 0) s.vs->reads_vp_offset = ReadsViewportOffset(s.vs->program);
+    bool offset = !sh.prog || s.vs->reads_vp_offset;
     return offset ? -0.5f * TargetScale() : 0.0f;
 }
 
@@ -2055,7 +2134,7 @@ void D3D12Backend::StartPreload() {
     if (jobs->empty()) return;
     std::thread([this, jobs, gs, missing] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        auto t = PerfClock::now();
+        auto t = WallClock::now();
         size_t made = 0, taken = 0;
         for (const Job& j : *jobs) {
             {
@@ -2082,7 +2161,7 @@ void D3D12Backend::StartPreload() {
             }
         }
         LOGR("d3d12: preloaded %zu pipelines in %.0f ms (%zu made first by the game, %zu without their shaders)", made,
-             PerfMs(t), taken, missing);
+             WallMs(t), taken, missing);
     }).detach();
 }
 
@@ -2261,14 +2340,26 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
+    // cheap change check once per frame: lock epochs plus a sample of the bytes. A texture drawn every frame and found
+    // unchanged for kStableChecks is hashed every 4th frame only (staggered by address) while nothing locks it: the
+    // hashing was 2 ms of the One's render thread a race frame. One back after a frame unused is checked at once,
+    // as the streamer fills a freed texture's memory while nothing draws it
     if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
+        constexpr uint32_t kStableChecks = 8;
+        bool used_last = tx.frame == presents_;
         tx.frame = presents_ + 1;
+        uint64_t serial = DirtySerial();
+        uint64_t epoch = serial == tx.serial ? tx.dirty : DirtyEpoch(d.data);
+        tx.serial = serial;
+        bool skip = same && used_last && tx.palette == palette.hash && epoch == tx.dirty &&
+                    tx.stable >= kStableChecks && ((presents_ + (d.data >> 12)) & 3);
+        tx.dirty = epoch;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+        uint64_t sig = skip ? tx.sig : MemSig(d.data, total) ^ epoch ^ palette.hash;
         g_perf.sig += PerfMs(perf_t);
+        tx.stable = sig == tx.sig && same ? tx.stable + 1 : 0;
         if (sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
@@ -2445,17 +2536,26 @@ uint32_t D3D12Backend::EnsureStageSamplers(const State& s, const DrawTextures& s
     D3D12_SAMPLER_DESC sd[4];
     uint32_t aniso = app::Get().aniso;
     for (int i = 0; i < 4; i++) sd[i] = StageSampler(s, i, stages, clamp, aniso);
+    // most draws take the last draw's four
+    if (last_sd_known_ && !std::memcmp(sd, last_sd_, sizeof(sd))) return last_sd_base_;
     uint64_t key = Hash(sd, sizeof(sd));
+    uint32_t base;
     auto it = samplers_.find(key);
-    if (it != samplers_.end()) return it->second;
-    if (smp_used_ + 4 > kSamplerCount) {
-        samplers_.clear();
-        smp_used_ = 0;
+    if (it != samplers_.end()) {
+        base = it->second;
+    } else {
+        if (smp_used_ + 4 > kSamplerCount) {
+            samplers_.clear();
+            smp_used_ = 0;
+        }
+        base = smp_used_;
+        smp_used_ += 4;
+        for (int i = 0; i < 4; i++) dev_->CreateSampler(&sd[i], Cpu(smp_heap_.Get(), base + i, smp_inc_));
+        samplers_[key] = base;
     }
-    uint32_t base = smp_used_;
-    smp_used_ += 4;
-    for (int i = 0; i < 4; i++) dev_->CreateSampler(&sd[i], Cpu(smp_heap_.Get(), base + i, smp_inc_));
-    samplers_[key] = base;
+    std::memcpy(last_sd_, sd, sizeof(sd));
+    last_sd_base_ = base;
+    last_sd_known_ = true;
     return base;
 }
 
@@ -2792,23 +2892,61 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
 
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                                    GuestExtent size, DrawConstants& c) {
-    Alloc vc = Upload(sizeof(s.vsc), 256);
-    std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
-    Alloc dc = Upload(sizeof(DrawConstants), 256);
+    PerfLap lap;
+    // the vertex constants (3 KB) and the draw's own go up only when they differ from the last draw's, which most
+    // draws' do not: the last ones stay bound while the ring holds them. An extension edits its copy of them
+    if (ext_) {
+        Alloc vc = Upload(sizeof(s.vsc), 256);
+        std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
+        ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
+        cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
+        vc_epoch_ = 0;
+    } else if (sh.prog) {
+        // only the registers the program reads are written; the rest of its 3 KB in the ring is never read.
+        // The fixed function shaders read none, and leave the binding as it was
+        if (!(s.vs->const_range >> 16)) {
+            uint32_t lo, hi;
+            ConstantRange(s.vs->program, lo, hi);
+            s.vs->const_range = lo | hi << 8 | 1u << 16;
+        }
+        uint32_t lo = s.vs->const_range & 0xFF, hi = (s.vs->const_range >> 8) & 0xFF;
+        size_t at = size_t(lo) * sizeof(s.vsc[0]), n = size_t(hi - lo + 1) * sizeof(s.vsc[0]);
+        const uint8_t* now = reinterpret_cast<const uint8_t*>(s.vsc.data()) + at;
+        uint8_t* last = reinterpret_cast<uint8_t*>(last_vsc_.data()) + at;
+        if (vc_epoch_ != state_epoch_ || vc_gen_ != upload_gen_ || lo < vc_lo_ || hi > vc_hi_ ||
+            std::memcmp(last, now, n)) {
+            Alloc vc = Upload(sizeof(s.vsc), 256);
+            std::memcpy(vc.cpu + at, now, n);
+            std::memcpy(last, now, n);
+            cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
+            vc_epoch_ = state_epoch_;
+            vc_gen_ = upload_gen_;
+            vc_lo_ = lo;
+            vc_hi_ = hi;
+        }
+    }
+    lap(g_perf.d_vsc);
     FillSurfaceConstants(s, size, c);
     // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
     if (k.topo == uint32_t(Topology::Points)) c.surf[3] = TargetScale();
     FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
-    if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillTextureConstants(s, sh, stages, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
     }
-    std::memcpy(dc.cpu, &c, sizeof(c));
-    cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
-    cl_->SetGraphicsRootConstantBufferView(1, dc.gpu);
+    // a program's draw reads none of the fixed function's part at the end
+    size_t n = sh.prog ? offsetof(DrawConstants, wv) : sizeof(c);
+    if (dc_epoch_ != state_epoch_ || dc_gen_ != upload_gen_ || n > dc_n_ || std::memcmp(&c, &last_dc_, n)) {
+        Alloc dc = Upload(sizeof(DrawConstants), 256);
+        std::memcpy(dc.cpu, &c, n);
+        std::memcpy(&last_dc_, &c, n);
+        cl_->SetGraphicsRootConstantBufferView(1, dc.gpu);
+        dc_epoch_ = state_epoch_;
+        dc_gen_ = upload_gen_;
+        dc_n_ = n;
+    }
 }
 
 void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
@@ -2919,18 +3057,63 @@ bool UnitTexcoords(const Assembled& a) {
 
 // a stage without a texture gets a null view of its kind; the samplers read the views after
 void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
-    uint32_t slot = AllocSrvSlots(4);
+    struct {
+        ID3D12Resource* res[4];
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv[4];
+    } key;
+    std::memset(&key, 0, sizeof(key));
     for (int i = 0; i < 4; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC& sv = stages.sv[i];
         if (!stages.res[i]) {
             sv.ViewDimension = NullViewDimension(stages.info[i].kind);
             sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         }
-        dev_->CreateShaderResourceView(stages.res[i], &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+        key.res[i] = stages.res[i];
+        key.sv[i] = sv;
+    }
+    static_assert(sizeof(key) == sizeof(last_views_key_));
+    bool same_views = views_epoch_ == state_epoch_ && views_frame_ == frame_ && views_wraps_ == srv_wraps_ &&
+                      !std::memcmp(&key, last_views_key_, sizeof(key));
+    if (same_views) {
+        uint32_t samplers = EnsureStageSamplers(s, stages, UnitTexcoords(a));
+        if (smp_epoch_ != state_epoch_ || samplers != last_smp_slot_)
+            cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
+        last_smp_slot_ = samplers;
+        smp_epoch_ = state_epoch_;
+        return;
+    }
+    if (srv_tables_frame_ != frame_ || srv_tables_wraps_ != srv_wraps_) {
+        srv_tables_.clear();
+        srv_tables_frame_ = frame_;
+        srv_tables_wraps_ = srv_wraps_;
+    }
+    uint64_t h = Hash(&key, sizeof(key));
+    uint32_t slot;
+    auto it = srv_tables_.find(h);
+    if (it != srv_tables_.end()) {
+        slot = it->second;
+    } else {
+        slot = AllocSrvSlots(4);
+        for (int i = 0; i < 4; i++)
+            dev_->CreateShaderResourceView(stages.res[i], &stages.sv[i], Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+        // a wrap inside AllocSrvSlots dropped the table's older slots: the cache starts again with this one
+        if (srv_tables_wraps_ != srv_wraps_) {
+            srv_tables_.clear();
+            srv_tables_wraps_ = srv_wraps_;
+        }
+        srv_tables_[h] = slot;
+        g_perf.srv_tables++;
     }
     cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), slot, srv_inc_));
+    std::memcpy(last_views_key_, &key, sizeof(key));
+    views_epoch_ = state_epoch_;
+    views_frame_ = frame_;
+    views_wraps_ = srv_wraps_;
     uint32_t samplers = EnsureStageSamplers(s, stages, UnitTexcoords(a));
-    cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
+    if (smp_epoch_ != state_epoch_ || samplers != last_smp_slot_)
+        cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
+    last_smp_slot_ = samplers;
+    smp_epoch_ = state_epoch_;
 }
 
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
@@ -2938,7 +3121,8 @@ void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
     D3D12_VIEWPORT vp{0, 0, W, H, 0, 1};
-    cl_->RSSetViewports(1, &vp);
+    bool known = raster_epoch_ == state_epoch_;
+    if (!known || std::memcmp(&vp, &last_vp_, sizeof(vp))) cl_->RSSetViewports(1, &vp);
     float sc = W / gw;
     LONG x0 = LONG(s.viewport.x * sc);
     LONG y0 = LONG(s.viewport.y * sc);
@@ -2952,14 +3136,22 @@ void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
     }
     D3D12_RECT rect{std::clamp<LONG>(x0, 0, LONG(W)), std::clamp<LONG>(y0, 0, LONG(H)),
                     std::clamp<LONG>(x1, 0, LONG(W)), std::clamp<LONG>(y1, 0, LONG(H))};
-    cl_->RSSetScissorRects(1, &rect);
+    if (!known || std::memcmp(&rect, &last_scissor_, sizeof(rect))) cl_->RSSetScissorRects(1, &rect);
+    last_vp_ = vp;
+    last_scissor_ = rect;
+    raster_epoch_ = state_epoch_;
 }
 
 void D3D12Backend::SetBlendFactorStencilRef(const State& s) {
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
-    cl_->OMSetBlendFactor(bf);
-    cl_->OMSetStencilRef(SimpleState(s, kMStencilRef) & 0xFF);
+    UINT ref = SimpleState(s, kMStencilRef) & 0xFF;
+    bool known = blend_epoch_ == state_epoch_;
+    if (!known || std::memcmp(bf, last_bf_, sizeof(bf))) cl_->OMSetBlendFactor(bf);
+    if (!known || ref != last_sref_) cl_->OMSetStencilRef(ref);
+    std::memcpy(last_bf_, bf, sizeof(bf));
+    last_sref_ = ref;
+    blend_epoch_ = state_epoch_;
 }
 
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
@@ -3088,36 +3280,59 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (!AssembleDraw(s, prim, start, count, indices, a)) return;
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
+    PerfLap lap;
     if (!BindTargets(s)) return;
     if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return;
+    lap(g_perf.d_targets);
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
+    lap(g_perf.d_vs);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
+    lap(g_perf.d_tex);
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
-    sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh);
+    if (ps_epoch_ == state_epoch_ && !std::memcmp(&pk, &last_pk_, sizeof(pk))) {
+        sh.pkey = last_pkey_;
+        sh.ph = last_ph_;
+        sh.ps_code = last_ps_code_;
+    } else {
+        sh.pkey = Hash(&pk, sizeof(pk));
+        EnsurePixelShader(pk, sh);
+        last_pk_ = pk;
+        last_pkey_ = sh.pkey;
+        last_ph_ = sh.ph;
+        last_ps_code_ = sh.ps_code;
+        ps_epoch_ = state_epoch_;
+    }
+    lap(g_perf.d_ps);
     if (!sh.vs_code || !sh.ps_code) return;
 
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
-    ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
-    if (!pso) return;
-    cl_->SetPipelineState(pso);
+    if (ext_ || pso_epoch_ != state_epoch_ || std::memcmp(&k, &last_pso_key_, sizeof(k))) {
+        ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+        if (!pso) return;
+        cl_->SetPipelineState(pso);
+        last_pso_key_ = k;
+        last_pso_ = pso;
+        pso_epoch_ = state_epoch_;
+    }
+    lap(g_perf.d_pso);
 
     // constants
     GuestExtent size;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     UploadConstants(s, sh, k, stages, size, c);
+    lap(g_perf.d_const);
 
     if (cap_) {
         CaptureDraw(s, prim, count, k, c, stages);
@@ -3129,11 +3344,13 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     SetTextureViewsAndSamplers(s, a, stages);
     SetViewportScissor(s, size.w);
     SetBlendFactorStencilRef(s);
+    lap(g_perf.d_views);
 
     // geometry, counted while the title runs a visibility test
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+    lap(g_perf.d_geom);
 }
 
 // a guest rect scaled to the target and clamped to it
@@ -3294,6 +3511,7 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
         if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) continue;
         cl_->RSSetViewports(1, &vp);
         cl_->RSSetScissorRects(1, &scissor);
+        ForgetState();
         float uv[4] = {r.x0 / src_t.gw, r.y0 / src_t.gh, (r.x1 - r.x0) / src_t.gw, (r.y1 - r.y0) / src_t.gh};
         uint32_t taps = uint32_t(std::ceil(std::max(src_scale / dst_scale, 1.0f) - kTapsSlack));
         float mul = 1 / dst_t.range;
@@ -3470,6 +3688,7 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE back) {
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
+    ForgetState();
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (app::Get().upscale && FsrFrame(t, back, vp)) return;
     Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_});
@@ -3519,6 +3738,7 @@ bool D3D12Backend::FsrFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE back, const D
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &out);
     cl_->RSSetScissorRects(1, &scissor);
+    ForgetState();
     float c[8] = {std::exp2(-s.fsr_sharpness), gamma_ ? 1.0f : 0.0f, float(x), float(y), float(w), float(h), 0, 0};
     FsrPass("rcas", fsr_tex_.Get(), kBgra, c);
     return true;
@@ -3567,6 +3787,7 @@ void D3D12Backend::RenderUi() {
     ImGui::Render();
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
     cl_->SetDescriptorHeaps(1, uh);
+    ForgetState();
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
 }
 
@@ -3609,6 +3830,7 @@ void D3D12Backend::ResetFrame() {
     f.alloc->Reset();
     f.garbage.clear();
     f.used = 0;
+    upload_gen_++;
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
     Begin();
@@ -3634,12 +3856,16 @@ void LogPerf() {
         Perf& p = g_perf;
         double n = double(perf_frames);
         double host = p.draw + p.clear + p.copy + p.present + p.sync;
-        LOGI("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
+        LOGR("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
              "compile %.2f; clear %.2f copy %.2f sync %.2f present %.2f [swap %.2f wait %.2f]) other %.2f",
              n * 1000.0 / el, el / n, host / n, p.draw / n, p.assemble / n, p.bind / n, p.sig / n, p.texup / n,
              p.compile / n, p.clear / n, p.copy / n, p.sync / n, p.present / n, p.swap / n, p.wait / n,
              (el - host) / n);
-        LOGI("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
+        LOGR("perf: draw phases per frame: targets %.2f vs %.2f textures %.2f ps %.2f pso %.2f constants %.2f "
+             "(vertex %.2f) views %.2f geometry %.2f | %.0f view tables made",
+             p.d_targets / n, p.d_vs / n, p.d_tex / n, p.d_ps / n, p.d_pso / n, p.d_const / n, p.d_vsc / n, p.d_views / n,
+             p.d_geom / n, p.srv_tables / n);
+        LOGR("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
              "resource %.2f fence %.2f flush %.2f copy %.2f, next frame %.2f) | read-backs waited for: %.1f lock, "
              "%.1f NOOVERWRITE",
              g_perf_capture_ns.exchange(0) / n / 1e6, g_perf_wait_ns.exchange(0) / n / 1e6,
@@ -3648,7 +3874,7 @@ void LogPerf() {
              g_perf_wait_kind_ns[3].exchange(0) / n / 1e6, g_perf_wait_kind_ns[4].exchange(0) / n / 1e6,
              g_perf_wait_kind_ns[5].exchange(0) / n / 1e6, g_perf_sync_block.exchange(0) / n,
              g_perf_sync_late.exchange(0) / n);
-        LOGI("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
+        LOGR("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
              "hashed | %.1f tex uploads %.2f MB, %.1f new tex, %.1f new targets, %.1f target uploads, %.1f shrinks, "
              "%.1f read-backs %.1f late | %llu shaders %llu psos this second",
              p.draws / n, p.raw / n, p.verts / n / 1000.0, p.upload / n / 1048576.0, p.overflow / n, p.sigs / n,

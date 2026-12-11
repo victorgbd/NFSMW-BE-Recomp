@@ -25,8 +25,14 @@
 #include <imgui.h>
 
 #include "app/app.h"
+#include "core/diag.h"
+#include "core/log.h"
 #include "common/options.h"
 #include "uwp.h"
+
+namespace app {
+extern std::atomic<uint64_t> g_pace_ns;  // main_uwp.cpp's Pace: time it held the title back
+}
 
 namespace gpu {
 uint64_t GpuBusyNs();  // sdk/runtime/gpu/d3d12.cpp
@@ -185,6 +191,62 @@ void MeasureLoad(double wall_ms) {
     g_load = std::move(l);
 }
 
+// XBE_PERF (a file perf in LocalState): every thread's share of a core over the last 2 s, the busiest first, in the
+// log; the overlay shows the top three only, and only while it is on
+void LogThreads() {
+    static Clock::time_point last = Clock::now();
+    static std::unordered_map<DWORD, uint64_t> before;
+    Clock::time_point now = Clock::now();
+    double wall_ms = Ms(last, now);
+    if (wall_ms < 2000) return;
+    last = now;
+    double wall_100ns = wall_ms * 10000.0;
+    std::unordered_map<DWORD, uint64_t> after;
+    std::vector<Thread> all;
+    FILETIME c, e, k, u;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    DWORD self = GetCurrentProcessId();
+    double total = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != self) continue;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        if (GetThreadTimes(h, &c, &e, &k, &u)) {
+            uint64_t busy = FileTime(k) + FileTime(u);
+            after[te.th32ThreadID] = busy;
+            auto it = before.find(te.th32ThreadID);
+            if (it != before.end() && busy >= it->second) {
+                Thread t;
+                t.percent = float(double(busy - it->second) / wall_100ns * 100.0);
+                total += t.percent;
+                PWSTR name = nullptr;
+                if (SUCCEEDED(GetThreadDescription(h, &name)) && name && name[0]) t.name = Utf8(name);
+                if (name) LocalFree(name);
+                if (t.name.empty()) t.name = "#" + std::to_string(te.th32ThreadID);
+                if (t.percent >= 1.0f) all.push_back(std::move(t));
+            }
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    bool primed = !before.empty();
+    before = std::move(after);
+    if (!primed) return;
+    std::sort(all.begin(), all.end(), [](const Thread& a, const Thread& b) { return a.percent > b.percent; });
+    std::string line;
+    char buf[96];
+    for (size_t i = 0; i < all.size() && i < 10; i++) {
+        snprintf(buf, sizeof(buf), "%s%s %.0f%%", i ? ", " : "", all[i].name.c_str(), all[i].percent);
+        line += buf;
+    }
+    uint64_t pace = app::g_pace_ns.exchange(0);
+    LOGR("perf: threads (%.0f%% of a core in all): %s | frame cap waited %.1f ms a second", total, line.c_str(),
+         pace / 1e6 / (wall_ms / 1000.0));
+}
+
 ImVec4 RateColour(double fps, double target) {
     if (fps >= target * 0.95) return ImVec4(0.45f, 0.95f, 0.45f, 1.0f);
     if (fps >= target * 0.75) return ImVec4(1.0f, 0.85f, 0.3f, 1.0f);
@@ -240,6 +302,7 @@ void DrawOverlay() {
         if (o.fps_counter && o.fps_usage) MeasureLoad(since);
         g_last_stats = now;
     }
+    if (diag::Perf()) LogThreads();
 
     const game::Options& o = game::Opt();
     if (!o.fps_counter) return;

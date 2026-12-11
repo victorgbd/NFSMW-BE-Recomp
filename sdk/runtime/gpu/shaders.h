@@ -45,6 +45,8 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
+// the c registers (0 to 191, hardware order) the program's HLSL reads, all of them when it indexes through a0
+void ConstantRange(const std::vector<uint32_t>& program, uint32_t& lo, uint32_t& hi);
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
@@ -92,15 +94,16 @@ struct DrawConstants {
     float wvp[16];      // fixed function
     float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
     float spread[4][4]; // kTexWide: tap step in uv, taps per axis
-    // fixed function, lit in view space
+    float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
+    float vattr[16][4];  // State::vattr
+    // fixed function, lit in view space: last, as only FixedVertexHlsl reads it, and a program's draw uploads the
+    // buffer up to here
     float wv[16];
     float wvn[16];       // normals: inverse transpose of wv
     float tm[4][16];     // texture transforms
     float mat[5][4];     // material diffuse, ambient, specular, emissive, power
     float amb[4];        // D3DRS_AMBIENT
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
-    float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
-    float vattr[16][4];  // State::vattr
 };
 
 }  // namespace gpu

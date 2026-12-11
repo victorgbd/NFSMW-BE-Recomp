@@ -1,6 +1,7 @@
 #include "gpu/texture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
@@ -257,6 +258,8 @@ float DepthTexel(uint32_t fmt, const uint8_t* p) {
 std::mutex g_dirty_lock;
 std::unordered_map<uint32_t, uint64_t> g_dirty;
 uint64_t g_epoch = 1;
+// g_epoch as last published: a reader that saw it unchanged knows no lock came since, without the lock or the map
+std::atomic<uint64_t> g_dirty_serial{1};
 
 }  // namespace
 
@@ -430,7 +433,10 @@ void MarkDirty(uint32_t res) {
     uint32_t data = mem::VirtualFromPhysical(kernel::R32(res + 4));
     std::lock_guard<std::mutex> lock(g_dirty_lock);
     g_dirty[data] = ++g_epoch;
+    g_dirty_serial.store(g_epoch, std::memory_order_release);
 }
+
+uint64_t DirtySerial() { return g_dirty_serial.load(std::memory_order_acquire); }
 
 uint64_t DirtyEpoch(uint32_t data) {
     std::lock_guard<std::mutex> lock(g_dirty_lock);

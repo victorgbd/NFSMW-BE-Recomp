@@ -29,6 +29,7 @@ struct Target {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     uint32_t data = 0, bytes = 0;
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
+    uint64_t serial = 0;          // DirtySerial when epoch was last looked up
     bool drawn = false;           // the GPU wrote it since the last readback
     uint64_t writes = 0;          // draws, clears and copies into it: a cube of targets copies faces that moved on
     std::vector<uint8_t> read;    // what Sync left in guest memory

@@ -18,6 +18,7 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "gpu/backend.h"
+#include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "xdk/d3d8.h"
@@ -1235,6 +1236,17 @@ std::shared_ptr<gpu::VertexShader> g_select_inputs;  // the last selected inputs
 uint32_t g_select_handle = 0;
 // the render thread tells shaders apart by pointer: one object per inputs and program, kept alive
 std::map<std::pair<uint64_t, uint64_t>, std::shared_ptr<gpu::VertexShader>> g_selected;
+// Selects are about one a draw: building the program and hashing it byte by byte, with a new inputs object for each
+// direct record, was a few percent of the title thread. The last selects by inputs and slot, while no slot was
+// written (g_program_gen), and the direct records' inputs by the bytes of their format, skip all that
+uint64_t g_program_gen = 1;
+struct SelectMemo {
+    std::shared_ptr<gpu::VertexShader> inputs, vs;  // inputs held: its address is the key
+    uint32_t address = 0;
+    uint64_t gen = 0;
+};
+std::array<SelectMemo, 16> g_select_memo;
+std::unordered_map<uint64_t, std::shared_ptr<gpu::VertexShader>> g_direct;
 
 uint64_t Fnv(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -1257,6 +1269,7 @@ uint32_t ElementBytes(uint32_t t) {
 void LoadProgram(uint32_t ins, uint32_t count, uint32_t address) {
     for (uint32_t i = 0; i < count && address + i < kProgramSlots; i++)
         for (uint32_t d = 0; d < 4; d++) g_program_slots[address + i][d] = R32(ins + (i * 4 + d) * 4);
+    g_program_gen++;
 }
 
 // a record no CreateVertexShader made: its D3DVERTEXATTRIBUTEFORMAT, 16 inputs of stream, offset, format
@@ -1270,6 +1283,30 @@ std::shared_ptr<gpu::VertexShader> DirectInputs(uint32_t handle) {
         vs->stream_stride[stream] = std::max(vs->stream_stride[stream], offset + ElementBytes(type));
     }
     return vs;
+}
+
+// the slots from address hold prog to its last instruction: the title loads its programs again and again, unchanged
+bool SameProgram(const std::vector<uint32_t>& prog, uint32_t address) {
+    size_t n = prog.size() / 4;
+    if (!n || address + n > kProgramSlots || !(g_program_slots[address + n - 1][3] & 1)) return false;
+    for (size_t i = 0; i + 1 < n; i++)
+        if (g_program_slots[address + i][3] & 1) return false;  // ends earlier now
+    return !std::memcmp(g_program_slots[address].data(), prog.data(), n * 16);
+}
+
+std::shared_ptr<gpu::VertexShader> DirectInputsCached(uint32_t handle) {
+    constexpr uint32_t kFormatBytes = 16 * 16;
+    uint64_t key = gpu::Hash(HostPtr((handle & ~1u) + kRecordAttributeFormat), kFormatBytes);
+    auto& in = g_direct[key];
+    if (!in) {
+        if (g_direct.size() > 1024) {  // a record whose spare words change: start again, memos and all
+            g_direct.clear();
+            g_select_memo = {};
+            return g_direct[key] = DirectInputs(handle);
+        }
+        in = DirectInputs(handle);
+    }
+    return in;
 }
 }  // namespace
 
@@ -1292,6 +1329,7 @@ HLE_STDCALL(D3DDevice_LoadVertexShader, 2) {
     const auto& prog = it->second->program;
     for (uint32_t i = 0; i * 4 + 4 <= prog.size() && a[1] + i < kProgramSlots; i++)
         std::memcpy(g_program_slots[a[1] + i].data(), &prog[i * 4], 16);
+    g_program_gen++;
     return 0;
 }
 
@@ -1301,10 +1339,18 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
     uint32_t h = a[0], address = a[1];
     if (h) {
         auto it = g_vs.find(h);
-        g_select_inputs = it != g_vs.end() ? it->second : DirectInputs(h);
+        g_select_inputs = it != g_vs.end() ? it->second : DirectInputsCached(h);
         g_select_handle = h | 1;
     }
     if (!g_select_inputs || address >= kProgramSlots) return 0;
+    SelectMemo& memo = g_select_memo[(reinterpret_cast<uintptr_t>(g_select_inputs.get()) >> 4 ^ address * 7) & 15];
+    if (memo.inputs == g_select_inputs && memo.address == address &&
+        (memo.gen == g_program_gen || SameProgram(memo.vs->program, address))) {
+        memo.gen = g_program_gen;
+        g_state.vs = memo.vs;
+        g_state.vs_handle = g_select_handle;
+        return 0;
+    }
     std::vector<uint32_t> prog;
     for (uint32_t s = address; s < kProgramSlots; s++) {
         prog.insert(prog.end(), g_program_slots[s].begin(), g_program_slots[s].end());
@@ -1323,6 +1369,7 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
         LOG_FIRST(64, "d3d: selected vertex program at %u, %zu instructions, handle %08X", address,
                   vs->program.size() / 4, g_select_handle);
     }
+    memo = {g_select_inputs, vs, address, g_program_gen};
     g_state.vs = vs;
     g_state.vs_handle = g_select_handle;
     return 0;
@@ -1753,6 +1800,7 @@ bool ApplyTransformMethod(uint32_t m, uint32_t v) {
         g_program_dword = 0;
     } else if (m >= kMProgram && m < kMProgramEnd) {
         if (g_program_load < kProgramSlots) g_program_slots[g_program_load][g_program_dword] = v;
+        g_program_gen++;
         if (++g_program_dword == 4) g_program_dword = 0, g_program_load++;
     } else {
         return false;

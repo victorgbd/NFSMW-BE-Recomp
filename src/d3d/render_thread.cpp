@@ -5,7 +5,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #else
-#include <emmintrin.h>
+#include <smmintrin.h>
 #endif
 #include <pthread.h>
 
@@ -125,13 +125,19 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
 constexpr size_t kPiece = 64;  // bytes compared and sent at once
 
 // equal 64 byte pieces, the scan over the state on every draw
-bool SamePiece(const uint8_t* a, const uint8_t* b) {
+inline bool SamePiece(const uint8_t* a, const uint8_t* b) {
 #if defined(__aarch64__)
     uint8x16_t diff = vdupq_n_u8(0);
     for (size_t i = 0; i < kPiece; i += 16) diff = vorrq_u8(diff, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
     return vmaxvq_u8(diff) == 0;
 #else
-    return Same(a, b, kPiece);
+    // four loads a side, one test: a call to Same with its tail memcmp was most of SendState on the One
+    auto x = [&](size_t i) {
+        return _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+    };
+    __m128i d = _mm_or_si128(_mm_or_si128(x(0), x(16)), _mm_or_si128(x(32), x(48)));
+    return _mm_testz_si128(d, d);
 #endif
 }
 

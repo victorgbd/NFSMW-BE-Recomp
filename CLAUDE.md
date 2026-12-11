@@ -66,6 +66,20 @@ upstream's (read them at the commit in `UPSTREAM_ANDROID_COMMIT`), not this repo
   RCAS only) and `fsr_sharpness` (stops off), fields added to the SDK's `app/app.h` and saved by `main_uwp.cpp`.
   The launcher's backdrop and the tiles are the 360 port's (`uwp/Assets`, `fondo_lanzador.png` gitignored).
 - Every import must be in `WindowsApp.lib` or the console will not load the exe; `uwp/package.ps1` checks it.
+- The render thread's per-draw cost (`gpu/d3d12.cpp`), the One's limit in a race: a draw sets only what differs from
+  the last one (viewport, scissor, blend factor, stencil ref, pipeline, pixel shader, view and sampler tables, root
+  constant buffers), all forgotten by `ForgetState` at `Begin` and in every other pass that sets them; the vertex
+  constants go up only for a program's draw and only the registers it reads (`ConstantRange`, cached in the
+  `VertexShader`), the draw constants up to `wv` for one (the fixed function's part is last in `DrawConstants` and its
+  HLSL); a texture drawn every frame and unchanged for 8 checks is hashed every 4th frame while nothing locks it
+  (`DirtySerial`, which also spares `LatchCpuWrite` the lock); the perf timers read the clock only with `perf` on.
+  `src/d3d/d3d8.cpp` memoizes SelectVertexShader by inputs and slot (the title loads the same programs again and again).
+  On the City Perimeter grid: 42.8 fps before, 57 after, the title's own code (~16 ms) the limit now.
+- Measuring on the console, by files in LocalState: `perf` (perf lines once a second, the threads' loads every 2 s),
+  `pad_remote` (`uwp/input_uwp.cpp` reads pad steps from `LocalState\pad_cmd`: button names, `HOLD <inputs> <ms>`,
+  `WAIT <ms>`, `CLEAR`; the Device Portal writes the file), `profile` (`uwp/profiler_uwp.cpp` samples the named
+  threads into `logs\profile.txt`, read with `tools/profile.py`; it slows them, so take fps without it). Quick Play is
+  a random race: compare builds on Custom Race, Circuit, City Perimeter, on the grid.
 - `.claude/agents/ui-360.md`: read-only agent that knows the UI of the Xbox 360 port in
   `C:\Users\victor\Documents\proyectos\NFSMW-Recompiled` (its UWP launcher especially); use it to match screens,
   strings and styles.

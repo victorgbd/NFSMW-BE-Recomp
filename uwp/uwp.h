@@ -94,6 +94,7 @@ void UiCharEvent(uint32_t code);                    // UI thread, under app::UiL
 bool PanelChord(const RawPad& pad);
 
 // ---- the performance overlay (overlay_uwp.cpp)
+void StartProfiler();        // profiler_uwp.cpp: with a file profile in LocalState
 void DrawOverlay();          // render thread, in the game's ImGui frame
 void ToggleOverlay();        // View + X, F2: the FPS COUNTER setting, saved
 bool OverlayChord(const RawPad& pad);  // View + X: true once per press
