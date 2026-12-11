@@ -30,7 +30,7 @@ A controller-driven launcher opens before the game, laid out as the [Xbox 360 po
 - Saves are checked at every start: a changed save is backed up, and one whose writing was cut short is put back from its last good copy.
 
 ### Controls
-- Launcher: A select, B back, LB / RB tabs, Menu play.
+- Launcher: D-pad or left stick to move, A select, B back, LB / RB tabs (as the Xbox 360 port's launcher).
 - Game: the Xbox controller as on the original console; LB / RB are the game's White / Black buttons. Bindings can be changed in XBOX OPTIONS.
 - B never closes the app.
 
@@ -68,7 +68,7 @@ The first build compiles the whole recompiled game (128 partitions) and takes a 
 The full guide, in Spanish, is [docs/xbox.md](docs/xbox.md).
 
 ## Status
-Working on a Windows PC: the launcher, boot, menus, races, sound, controllers, the D3D12 renderer with FSR, the shader cache and the overlay. Not yet tested on a real Xbox console.
+Working on a Windows PC: the launcher, boot, menus, races, sound, controllers, the D3D12 renderer with FSR, the shader cache and the overlay. On an Xbox One (as a Game in Dev Home): the launcher, boot, menus and races, at 25 to 60 fps.
 
 Still to do:
 - Some graphics switches from the Android renderer are not in the D3D12 backend yet: CAR REFLECTIONS / ROAD REFLECTIONS / SHADOWS off do not do everything, and texture packs and the cinematic mode's photos and video are missing.

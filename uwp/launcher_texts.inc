@@ -121,26 +121,26 @@ const char* const kTexts[kTextCount][kLangCount] = {
     {"Saves", "Partidas", "Jogos salvos", "Salvataggi", "Spielstände", "Sauvegardes", "Zapisy", "セーブデータ",
      "저장 데이터", "存檔"},
     // kFooter
-    {"Controller: D-pad and A; B back; LB/RB switch tabs; Menu plays.   Keyboard: arrows, Space, Esc.   The game on "
-     "USB: an .iso on an NTFS or exFAT drive.",
-     "Mando: cruceta y A; B atrás; LB/RB cambian de pestaña; Menú juega.   Teclado: flechas, Espacio, Esc.   El juego "
-     "en USB: .iso en una unidad NTFS o exFAT.",
-     "Controle: direcional e A; B volta; LB/RB trocam de aba; Menu joga.   Teclado: setas, Espaço, Esc.   O jogo no "
-     "USB: .iso em uma unidade NTFS ou exFAT.",
-     "Controller: croce direzionale e A; B indietro; LB/RB cambiano scheda; Menu gioca.   Tastiera: frecce, Spazio, "
-     "Esc.   Il gioco su USB: .iso su un'unità NTFS o exFAT.",
-     "Controller: Steuerkreuz und A; B zurück; LB/RB wechseln den Tab; Menü spielt.   Tastatur: Pfeiltasten, "
-     "Leertaste, Esc.   Das Spiel auf USB: .iso auf einem NTFS- oder exFAT-Laufwerk.",
-     "Manette" NB ": croix et A" NB "; B retour" NB "; LB/RB changent d'onglet" NB "; Menu lance le jeu.   Clavier" NB
+    {"Controller: D-pad and A; B back; LB/RB switch tabs.   Keyboard: arrows, Space, Esc.   The game on USB: an "
+     ".iso on an NTFS or exFAT drive.",
+     "Mando: cruceta y A; B atrás; LB/RB cambian de pestaña.   Teclado: flechas, Espacio, Esc.   El juego en USB: "
+     ".iso en una unidad NTFS o exFAT.",
+     "Controle: direcional e A; B volta; LB/RB trocam de aba.   Teclado: setas, Espaço, Esc.   O jogo no USB: .iso "
+     "em uma unidade NTFS ou exFAT.",
+     "Controller: croce direzionale e A; B indietro; LB/RB cambiano scheda.   Tastiera: frecce, Spazio, Esc.   Il "
+     "gioco su USB: .iso su un'unità NTFS o exFAT.",
+     "Controller: Steuerkreuz und A; B zurück; LB/RB wechseln den Tab.   Tastatur: Pfeile, Leertaste, Esc.   Das "
+     "Spiel auf USB: .iso auf einem NTFS- oder exFAT-Laufwerk.",
+     "Manette" NB ": croix directionnelle et A" NB "; B retour" NB "; LB/RB changent d'onglet.   Clavier" NB
      ": flèches, Espace, Échap.   Le jeu sur USB" NB ": .iso sur un lecteur NTFS ou exFAT.",
-     "Kontroler: krzyżak i A; B wstecz; LB/RB zmieniają kartę; Menu uruchamia grę.   Klawiatura: strzałki, Spacja, "
-     "Esc.   Gra na USB: plik .iso na dysku NTFS lub exFAT.",
-     "コントローラー: 方向パッドと A、B で戻る、LB/RB でタブ切り替え、メニューでプレイ。   キーボード: 矢印、Space、"
-     "Esc。   USB のゲーム: NTFS または exFAT ドライブ上の .iso。",
-     "컨트롤러: 방향 패드와 A, B 뒤로, LB/RB 탭 전환, 메뉴 플레이.   키보드: 화살표, Space, Esc.   USB의 게임: "
-     "NTFS 또는 exFAT 드라이브의 .iso.",
-     "控制器：方向鍵與 A；B 返回；LB/RB 切換分頁；選單鍵開始遊戲。   鍵盤：方向鍵、Space、Esc。   USB 上的遊戲："
-     "NTFS 或 exFAT 磁碟上的 .iso。"},
+     "Pad: krzyżak i A; B wstecz; LB/RB zmieniają kartę.   Klawiatura: strzałki, Spacja, Esc.   Gra na USB: .iso "
+     "na dysku NTFS lub exFAT.",
+     "コントローラー: 十字ボタンと A、B で戻る、LB/RB でタブ切り替え。   キーボード: 矢印、Space、Esc。   USB "
+     "のゲーム: NTFS か exFAT のドライブに .iso を置きます。",
+     "컨트롤러: 방향 패드와 A, B 뒤로, LB/RB 탭 전환.   키보드: 화살표, Space, Esc.   USB의 게임: NTFS 또는 exFAT "
+     "드라이브의 .iso.",
+     "控制器：方向鍵與 A；B 返回；LB/RB 切換分頁。   鍵盤：方向鍵、空白鍵、Esc。   USB 上的遊戲：NTFS 或 exFAT "
+     "磁碟機上的 .iso。"},
     // kDrives
     {"Drives", "Unidades", "Unidades", "Unità", "Laufwerke", "Lecteurs", "Dyski", "ドライブ", "드라이브", "磁碟機"},
     // kUp

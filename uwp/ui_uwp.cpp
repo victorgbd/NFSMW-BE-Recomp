@@ -3,6 +3,7 @@
 // game's body font for the panel, as on Android (upstream's native/ui.cpp).
 #include <chrono>
 #include <cmath>
+#include <iterator>
 #include <vector>
 
 #include <imgui.h>
@@ -94,6 +95,34 @@ void FeedPad(ImGuiIO& io, bool hold_off) {
     stick(ImGuiKey_GamepadLStickDown, ImGuiKey_GamepadLStickUp, pad.ly);
     io.AddKeyAnalogEvent(ImGuiKey_GamepadL2, !hold_off && pad.lt > 0.3f, hold_off ? 0 : pad.lt);
     io.AddKeyAnalogEvent(ImGuiKey_GamepadR2, !hold_off && pad.rt > 0.3f, hold_off ? 0 : pad.rt);
+}
+
+// the launcher's controller, as the 360 port's (its SDK turns the pad into keys for ImGui's keyboard navigation): the
+// D-pad and the left stick are the arrows, A Space, B Escape, LB / RB Page Up / Down, and nothing else. Only changes
+// are sent, so a keyboard's own presses of the same keys are not undone every frame
+void FeedPadAsKeys(ImGuiIO& io, bool hold_off) {
+    RawPad pad = ReadAnyPad();
+    io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
+    // the stick with some hysteresis, so a thumb resting near the line does not repeat
+    static bool stick[4] = {};  // left, right, up, down
+    auto axis = [&](bool& held, float v) { held = held ? v > 0.35f : v > 0.5f; };
+    axis(stick[0], pad.connected ? -pad.lx : 0);
+    axis(stick[1], pad.connected ? pad.lx : 0);
+    axis(stick[2], pad.connected ? pad.ly : 0);
+    axis(stick[3], pad.connected ? -pad.ly : 0);
+    uint32_t b = pad.connected && !hold_off ? pad.buttons : 0;
+    bool s = !hold_off;
+    const bool now[] = {(b & kDpadLeft) || (s && stick[0]), (b & kDpadRight) || (s && stick[1]),
+                        (b & kDpadUp) || (s && stick[2]),   (b & kDpadDown) || (s && stick[3]),
+                        (b & kA) != 0, (b & kB) != 0, (b & kLeftShoulder) != 0, (b & kRightShoulder) != 0};
+    constexpr ImGuiKey kKeys[] = {ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow,
+                                  ImGuiKey_Space,     ImGuiKey_Escape,     ImGuiKey_PageUp,  ImGuiKey_PageDown};
+    static bool was[std::size(kKeys)] = {};
+    for (size_t i = 0; i < std::size(kKeys); i++) {
+        if (now[i] == was[i]) continue;
+        was[i] = now[i];
+        io.AddKeyEvent(kKeys[i], now[i]);
+    }
 }
 
 }  // namespace uwp

@@ -49,6 +49,10 @@ if(GIT_EXECUTABLE)
     if(NOT failed AND head)
         set(BUILD_COMMIT ${head})
     endif()
+    # configured again after a commit or a checkout, so a build never carries an older commit
+    if(EXISTS ${REPO}/.git/logs/HEAD)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${REPO}/.git/logs/HEAD)
+    endif()
 endif()
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/build_info.h CONTENT "#define BUILD_COMMIT \"${BUILD_COMMIT}\"\n")
 

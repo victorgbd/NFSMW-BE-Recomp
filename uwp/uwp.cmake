@@ -14,8 +14,42 @@ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX
      "/runtime/app/|/core/input\\.cpp$|/gpu/render_thread\\.cpp$|/audio/xaudio2\\.cpp$|/xdk/(dsound|d3d8)\\.cpp$")
 file(GLOB GAME_HOST_SOURCES CONFIGURE_DEPENDS ${GAME}/*/*.cpp)
 file(GLOB UWP_SOURCES CONFIGURE_DEPENDS ${UWP}/*.cpp)
+# ImGui's DX12 backend with its buffers and font texture made not zeroed, as the 360 port makes all of its own: zeroed
+# by the system, the Xbox One's GPU read what the CPU wrote to a new upload buffer as zeros for a while (the launcher's
+# frames drawn black)
+file(READ ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp IMGUI_DX12)
+string(REPLACE "D3D12_HEAP_FLAG_NONE" "D3D12_HEAP_FLAG_CREATE_NOT_ZEROED" IMGUI_DX12 "${IMGUI_DX12}")
+# and made big enough never to grow, written whole when made (uwp/imgui_dx12_uwp.inc)
+string(REPLACE "#include <d3dcompiler.h>" "#include <d3dcompiler.h>
+#include \"${UWP}/imgui_dx12_uwp.inc\""
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "TotalVtxCount + 5000;" "TotalVtxCount + 65536;" IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "TotalIdxCount + 10000;" "TotalIdxCount + 131072;" IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "IID_PPV_ARGS(&fr->VertexBuffer)) < 0)" "IID_PPV_ARGS(&fr->VertexBuffer)) < 0 || !ImGui_UwpTouch(fr->VertexBuffer))"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "IID_PPV_ARGS(&fr->IndexBuffer)) < 0)" "IID_PPV_ARGS(&fr->IndexBuffer)) < 0 || !ImGui_UwpTouch(fr->IndexBuffer))"
+       IMGUI_DX12 "${IMGUI_DX12}")
+# the vertices and indices unmapped with the range written: ImGui passes an empty one ("the CPU wrote nothing"), which a
+# PC ignores but a driver that flushes the CPU's caches by it may not (the 360 port's drawer and the game's backend keep
+# their upload memory mapped and never say so)
+string(REPLACE "fr->VertexBuffer->Unmap(0, &range);"
+       "{ D3D12_RANGE w = { 0, (SIZE_T)((char*)vtx_dst - (char*)vtx_resource) }; fr->VertexBuffer->Unmap(0, &w); }"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "fr->IndexBuffer->Unmap(0, &range);"
+       "{ D3D12_RANGE w = { 0, (SIZE_T)((char*)idx_dst - (char*)idx_resource) }; fr->IndexBuffer->Unmap(0, &w); }"
+       IMGUI_DX12 "${IMGUI_DX12}")
+set(IMGUI_DX12_UWP ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_dx12_uwp.cpp)
+set(IMGUI_DX12_OLD "")
+if(EXISTS ${IMGUI_DX12_UWP})
+    file(READ ${IMGUI_DX12_UWP} IMGUI_DX12_OLD)
+endif()
+if(NOT IMGUI_DX12_OLD STREQUAL IMGUI_DX12)
+    file(WRITE ${IMGUI_DX12_UWP} "${IMGUI_DX12}")
+endif()
+set_source_files_properties(${IMGUI_DX12_UWP} PROPERTIES INCLUDE_DIRECTORIES ${imgui_SOURCE_DIR}/backends)
 set(IMGUI_SOURCES ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${IMGUI_DX12_UWP}
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)  # the launcher's (uwp/launcher_uwp.cpp)
 
 add_executable(main WIN32 ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${UWP_SOURCES} ${GEN_SOURCES}
                ${IMGUI_SOURCES} ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp)
@@ -32,7 +66,7 @@ set(HOST_SOURCES ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${UWP_SOURCES})
 set_source_files_properties(${HOST_SOURCES} PROPERTIES COMPILE_OPTIONS
     "-fno-strict-aliasing;-fsigned-char;-Wno-everything;-include;${UWP}/compat/crt_uwp.h")
 set_source_files_properties(${GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fsigned-char")
-target_link_libraries(main PRIVATE tomlplusplus::tomlplusplus d3d12 dxgi d3dcompiler xaudio2 dxguid WindowsApp)
+target_link_libraries(main PRIVATE tomlplusplus::tomlplusplus d3d11 d3d12 dxgi d3dcompiler xaudio2 dxguid WindowsApp)
 # a big stack for the title's main thread is the SDK's own threads'; the process's first thread runs the window
 target_link_options(main PRIVATE -Wl,/STACK:8388608 -Wl,/MAP:${CMAKE_CURRENT_BINARY_DIR}/mostwanted.map)
 option(XBE_VERBOSE_LOG "log info lines in a release build" OFF)

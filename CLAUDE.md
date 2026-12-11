@@ -20,7 +20,9 @@ upstream's (read them at the commit in `UPSTREAM_ANDROID_COMMIT`), not this repo
   guard), `texture_packs.cpp` (the packs' index) and `game_host.cpp` (the focus pause), moved into `uwp/`. The rest: `main_uwp.cpp` (CoreApplication, folders = LocalState, settings,
   `app::` and `host::`; `app::Output()` is the launcher's RESOLUTION, Settings width/height, else the screen's, and the
   game's swap chain is that size with `DXGI_SCALING_ASPECT_RATIO_STRETCH`), `launcher_uwp.cpp` (ImGui launcher laid
-  out as the 360 port's, with its own small D3D12 renderer torn down before the game's: file browser over
+  out as the 360 port's, with its own small renderer torn down before the game's (D3D11, as the original Xbox ports that
+  run on the One draw; the D3D12 one it had drew black frames there whenever ImGui's vertices reached further than
+  before, and is kept, chosen by a file `launcher_d3d12` in LocalState): file browser over
   StorageFolders, resolutions, upscaling, stored .zip save backups on the console or a USB drive; the 360 port's ten
   languages, texts in `launcher_texts.inc`, the CJK ones with the system's faces, the atlas made again on a change),
   `overlay_uwp.cpp` (the 360

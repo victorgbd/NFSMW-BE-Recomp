@@ -68,6 +68,13 @@ constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still
 constexpr uint64_t kUploadSize = 64ull << 20;
 // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
 constexpr uint64_t kUploadReserve = 8ull << 20;
+
+// the heaps the CPU writes or reads made not zeroed, as the 360 port makes its own (D3D12_OPTIONS7 says the flag is
+// there); textures and targets too kept the Xbox One's app from opening
+D3D12_HEAP_FLAGS g_no_zero = D3D12_HEAP_FLAG_NONE;
+D3D12_HEAP_FLAGS NoZero(const D3D12_HEAP_PROPERTIES& h) {
+    return h.Type == D3D12_HEAP_TYPE_UPLOAD || h.Type == D3D12_HEAP_TYPE_READBACK ? g_no_zero : D3D12_HEAP_FLAG_NONE;
+}
 constexpr uint32_t kSrvCount = kFrames * 32768;  // 32768 a frame
 constexpr uint32_t kSamplerCount = 2048;
 constexpr uint32_t kRtvCount = 1024;
@@ -884,6 +891,13 @@ public:
 private:
     std::atomic<uint64_t> present_fence_[4] = {};  // the fence value of each present, by its number % 4
 #endif
+    // a lost GPU or a stalled frame leaves nothing in the log by itself: the screen just freezes. The device's removal
+    // is logged with DRED's breadcrumbs and page fault, and a watchdog logs who stopped when presents stop coming
+    bool ReportRemoved(const char* where);
+    void StartWatchdog();
+    std::atomic<uint64_t> submitted_{0};       // fence_value_ as the watchdog may read it
+    std::atomic<uint64_t> title_frames_{0};    // WaitGpuFrame calls: one a title frame
+    std::atomic<int64_t> title_frame_ms_{0};   // when the last one came, ms on the steady clock
     Assembled asm_;  // kept between draws for its buffers
     // visibility tests: an occlusion query per counted draw, summed into report memory once the GPU is done
     struct Query {
@@ -939,6 +953,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
     LoadSettings();
     Begin();
+    StartWatchdog();
     LOGI("d3d12: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
 }
@@ -948,6 +963,19 @@ bool D3D12Backend::CreateDevice() {
         ComPtr<ID3D12Debug> dbg;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
     }
+#ifdef XBE_UWP
+    // DRED without the debug layer: on a removal the log says where the GPU stopped and what it read (the Xbox One's
+    // driver has lost the GPU over calls a PC's takes)
+    {
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+            dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        } else {
+            LOGR("d3d12: no DRED");
+        }
+    }
+#endif
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
     // dedicated GPU first on hybrid laptops
     ComPtr<IDXGIFactory6> f6;
@@ -965,11 +993,26 @@ bool D3D12Backend::CreateDevice() {
     LOGR("D3D12 adapter: %ls", adapter ? ad.Description : L"default");
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
+    // high priority, as the 360 port's queue; at normal (the suspect) the One's GPU read the upload heap as zeros at
+    // times (black frames) and hung with every command list finished
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
+            LOGE("d3d12: no command queue");
+            return false;
+        }
+    }
+    LOGR("d3d12: command queue at %s priority", qd.Priority ? "high" : "normal");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))))
+        g_no_zero = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    LOGR("d3d12: upload heaps %s", g_no_zero ? "not zeroed" : "zeroed (no OPTIONS7)");
     ComPtr<IDXGIFactory5> f5;
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
     tearing_ = tear;
+    LOGR("d3d12: tearing %s", tear ? "allowed" : "not supported");
     return true;
 }
 
@@ -990,6 +1033,9 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd) {
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = kFrames;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // the game writes its own alpha into the frame: left unspecified, the Xbox One composed the frame over the window's
+    // background by it, and the picture flickered to the splash colour
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     sd.Flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     ComPtr<IDXGISwapChain1> sc1;
 #ifdef XBE_UWP
@@ -1072,9 +1118,12 @@ void D3D12Backend::CreateFrames() {
         dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc));
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
         D3D12_RESOURCE_DESC bd = BufferDesc(kUploadSize);
-        dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&f.upload));
         f.upload->Map(0, nullptr, reinterpret_cast<void**>(&f.map));
+        // written whole now: the Xbox One's GPU drew nothing from upload memory the CPU had first written less than
+        // half a second before, and a frame uploading more than any before reached such memory
+        if (f.map) std::memset(f.map, 0, size_t(kUploadSize));
     }
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1085,7 +1134,7 @@ void D3D12Backend::CreateFrames() {
 void D3D12Backend::CreateGammaLut() {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_B8G8R8A8_UNORM, 256, 1);
-    dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+    dev_->CreateCommittedResource(&hp, NoZero(hp), &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                   IID_PPV_ARGS(&lut_));
 }
 
@@ -1119,7 +1168,7 @@ void D3D12Backend::StartTimestamp() {
         void* p = nullptr;
         if (FAILED(queue_->GetTimestampFrequency(&freq)) || !freq ||
             FAILED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&ts_heap_))) ||
-            FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                  IID_PPV_ARGS(&ts_rb_))) ||
             FAILED(ts_rb_->Map(0, nullptr, &p))) {
             LOG_FIRST(1, "d3d12: no timestamps, the GPU's load is not measured");
@@ -1163,6 +1212,7 @@ void D3D12Backend::Submit(bool wait) {
     ID3D12CommandList* lists[] = {cl_.Get()};
     queue_->ExecuteCommandLists(1, lists);
     queue_->Signal(fence_.Get(), ++fence_value_);
+    submitted_.store(fence_value_, std::memory_order_relaxed);
     if (ts_open_ >= 0) ts_pending_.push_back({uint32_t(ts_open_), fence_value_});
     ts_open_ = -1;
     Frame& f = CurrentFrame();
@@ -1213,7 +1263,7 @@ D3D12Backend::Alloc D3D12Backend::Upload(uint64_t size, uint64_t align) {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
     constexpr uint64_t kOwnAlign = 0x10000;  // a committed buffer's size granularity
     D3D12_RESOURCE_DESC bd = BufferDesc((size + kOwnAlign - 1) & ~(kOwnAlign - 1));
-    dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+    dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                   IID_PPV_ARGS(&r));
     uint8_t* p = nullptr;
     r->Map(0, nullptr, reinterpret_cast<void**>(&p));
@@ -1275,7 +1325,7 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
         cv.Format = td.Format;
         t.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
-    return SUCCEEDED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.state, &cv,
+    return SUCCEEDED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td, t.state, &cv,
                                                    IID_PPV_ARGS(&t.res)));
 }
 
@@ -1486,7 +1536,7 @@ ComPtr<ID3D12Resource> D3D12Backend::CreatePixelTexture(const std::vector<uint8_
     ComPtr<ID3D12Resource> tex;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_B8G8R8A8_UNORM, w, h);
-    dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+    dev_->CreateCommittedResource(&hp, NoZero(hp), &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                   IID_PPV_ARGS(&tex));
     uint32_t row = UploadPitch(w * 4);
     Alloc a = Upload(uint64_t(row) * h, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
@@ -1600,8 +1650,14 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
+    auto started = PerfClock::now();
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+    // the render thread waits for it: on the console's Jaguar a run of new shaders froze the picture for a while
+    if (double ms = PerfMs(started); ms >= 100.0) {
+        static int logged = 0;
+        if (logged++ < 32) LOGR("d3d12: %s %016llX took %.0f ms to compile", profile, (unsigned long long)hash, ms);
+    }
     if (FAILED(hr)) {
         LOGE("d3d12: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
@@ -1786,7 +1842,7 @@ ID3D12Resource* D3D12Backend::Feedback(Target& t) {
         D3D12_RESOURCE_DESC td = t.res->GetDesc();
         td.Flags = D3D12_RESOURCE_FLAG_NONE;
         t.fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.fb_state, nullptr,
+        if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td, t.fb_state, nullptr,
                                                  IID_PPV_ARGS(&t.fb)))) {
             return nullptr;
         }
@@ -2099,7 +2155,7 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     td.MipLevels = UINT16(tx.levels);
     td.Format = tx.fmt;
     td.SampleDesc.Count = 1;
-    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+    if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                              IID_PPV_ARGS(&tx.res)))) {
         textures_.erase(key);
         return false;
@@ -2298,7 +2354,7 @@ ID3D12Resource* D3D12Backend::BindCubeTargets(int stage, const TextureDesc& d, D
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC td = Texture2DDesc(ref->fmt, w, h);
         td.DepthOrArraySize = 6;
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+        if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                  IID_PPV_ARGS(&c.res)))) {
             cubes_.erase(d.data);
             return nullptr;
@@ -2966,7 +3022,7 @@ bool D3D12Backend::EnsureQueries() {
     D3D12_RESOURCE_DESC bd = BufferDesc(uint64_t(kQueries) * sizeof(uint64_t));
     void* p = nullptr;
     bool made = SUCCEEDED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&query_heap_))) &&
-                SUCCEEDED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                SUCCEEDED(dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                         nullptr, IID_PPV_ARGS(&query_rb_))) &&
                 SUCCEEDED(query_rb_->Map(0, nullptr, &p));
     if (!made) {
@@ -3435,7 +3491,7 @@ bool D3D12Backend::FsrFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE back, const D
         D3D12_RESOURCE_DESC td = Texture2DDesc(kBgra, w, h);
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         fsr_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, fsr_state_, nullptr,
+        if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td, fsr_state_, nullptr,
                                                  IID_PPV_ARGS(&fsr_tex_)))) {
             return false;
         }
@@ -3629,8 +3685,16 @@ void D3D12Backend::Present(const Surface& front) {
     DeliverReports();
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
-    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    HRESULT present_hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     g_perf.swap += PerfMs(perf_swap);
+    if (present_hr != S_OK) {
+        static int logged = 0;
+        if (logged < 8) {
+            logged++;
+            LOGR("d3d12: Present %08lX at present %llu", (unsigned long)present_hr, (unsigned long long)presents_);
+        }
+        if (FAILED(present_hr)) ReportRemoved("Present");
+    }
 
     presents_++;
     presents_seen_.store(presents_);
@@ -3785,7 +3849,7 @@ void D3D12Backend::RecordLateCopy(Late& l, uint32_t slot, ID3D12Resource* src) {
     if (!l.rb[slot]) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC bd = BufferDesc(bytes);
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+        if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                  nullptr, IID_PPV_ARGS(&l.rb[slot])))) {
             return;
         }
@@ -3837,7 +3901,7 @@ ComPtr<ID3D12Resource> D3D12Backend::Shrink(ID3D12Resource* src, D3D12_RESOURCE_
     if (free_rtv_.empty()) return nullptr;
     if (down) {
         Transition(down.Get(), down_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    } else if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+    } else if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &td,
                                                     D3D12_RESOURCE_STATE_RENDER_TARGET, &cv, IID_PPV_ARGS(&down)))) {
         return nullptr;
     }
@@ -3863,7 +3927,7 @@ bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::ve
     ComPtr<ID3D12Resource> rb;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC bd = BufferDesc(bytes);
-    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+    if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                              IID_PPV_ARGS(&rb)))) {
         return false;
     }
@@ -3952,6 +4016,101 @@ void D3D12Backend::SetGamma(const uint8_t* ramp) {
 
 }  // namespace
 
+// once, the first time the device is seen removed; false while it is not
+bool D3D12Backend::ReportRemoved(const char* where) {
+    HRESULT reason = dev_ ? dev_->GetDeviceRemovedReason() : S_OK;
+    if (reason == S_OK) return false;
+    static std::atomic<bool> reported{false};
+    if (reported.exchange(true)) return true;
+    LOGR("d3d12: device removed (seen at %s): %08lX", where, (unsigned long)reason);
+    ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+    if (FAILED(dev_.As(&dred))) {
+        LOGR("d3d12: no DRED data");
+        return true;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs))) {
+        int lists = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node && lists < 8;
+             node = node->pNext) {
+            if (!node->pLastBreadcrumbValue || !node->pCommandHistory) continue;
+            uint32_t done = *node->pLastBreadcrumbValue;
+            if (done >= node->BreadcrumbCount) continue;  // finished: not the one that stopped
+            lists++;
+            // D3D12_AUTO_BREADCRUMB_OP values; '<' marks the one it stopped at
+            std::string ops;
+            uint32_t first = done > 8 ? done - 8 : 0, last = std::min(done + 3, node->BreadcrumbCount);
+            for (uint32_t i = first; i < last; i++)
+                ops += " " + std::to_string(int(node->pCommandHistory[i])) + (i == done ? "<" : "");
+            LOGR("d3d12: a command list stopped after %u of %u ops; ops from %u:%s", done, node->BreadcrumbCount, first,
+                 ops.c_str());
+        }
+        if (!lists) LOGR("d3d12: every recorded command list had finished");
+    } else {
+        LOGR("d3d12: no breadcrumbs");
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault))) {
+        if (fault.PageFaultVA) {
+            LOGR("d3d12: page fault at GPU VA %016llX", (unsigned long long)fault.PageFaultVA);
+            for (int pass = 0; pass < 2; pass++) {
+                std::string types;
+                int n = 0;
+                for (const D3D12_DRED_ALLOCATION_NODE* a =
+                         pass ? fault.pHeadRecentFreedAllocationNode : fault.pHeadExistingAllocationNode;
+                     a; a = a->pNext, n++)
+                    if (n < 12) types += " " + std::to_string(int(a->AllocationType));
+                LOGR("d3d12: %d %s allocations there (D3D12_DRED_ALLOCATION_TYPE):%s", n,
+                     pass ? "recently freed" : "existing", types.c_str());
+            }
+        } else {
+            LOGR("d3d12: no page fault");
+        }
+    }
+    return true;
+}
+
+// logs who stopped once presents stop coming for a moment, and when they come again: the title (a game or loading
+// hang), the render thread, or the GPU (work sent and not finished, or the device removed)
+void D3D12Backend::StartWatchdog() {
+    std::thread([this] {
+        using clock = std::chrono::steady_clock;
+        uint64_t last = presents_seen_.load();
+        auto changed = clock::now();
+        bool stalled = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            uint64_t p = presents_seen_.load();
+            auto now = clock::now();
+            double idle = std::chrono::duration<double>(now - changed).count();
+            if (p != last) {
+                if (stalled) LOGR("watchdog: presents again after %.1f s", idle);
+                stalled = false;
+                last = p;
+                changed = now;
+                continue;
+            }
+            // the boot's first presents come with long gaps (loading, the shaders' first compiles)
+            if (stalled || p < 30 || idle < 1.5) continue;
+            stalled = true;
+            uint64_t done = fence_->GetCompletedValue(), sent = submitted_.load(std::memory_order_relaxed);
+            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            int64_t title_ms = title_frame_ms_.load(std::memory_order_relaxed);
+            double title_ago = title_ms ? double(now_ms - title_ms) / 1000.0 : -1.0;
+            HRESULT reason = dev_->GetDeviceRemovedReason();
+            const char* who = reason != S_OK  ? "the GPU was removed"
+                              : done < sent   ? "the GPU has not finished the work sent (a GPU hang or a wait in the queue)"
+                              : title_ago > idle - 0.5 ? "the title stopped presenting (a game or loading hang)"
+                                                       : "the render thread stopped presenting while the title runs";
+            LOGR("watchdog: no present for %.1f s at present %llu; title frames %llu, the last %.1f s ago; GPU fence "
+                 "%llu of %llu; device %08lX: %s",
+                 idle, (unsigned long long)p, (unsigned long long)title_frames_.load(), title_ago,
+                 (unsigned long long)done, (unsigned long long)sent, (unsigned long)reason, who);
+            if (reason != S_OK) ReportRemoved("watchdog");
+        }
+    }).detach();
+}
+
 #ifdef XBE_UWP
 namespace {
 D3D12Backend* g_d3d12 = nullptr;
@@ -3962,6 +4121,10 @@ void D3D12Backend::WaitGpuFrame(uint64_t n) {
     // work: waiting for the last one put the title, the render thread and the GPU in a row, and a frame of a little
     // over two refreshes took three (48 fps at 144 Hz; 30 at 60 once title and GPU pass 16.7 ms). One frame more in
     // flight keeps the GPU fed through the wait.
+    title_frames_.fetch_add(1, std::memory_order_relaxed);
+    title_frame_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
     if (app::Get().vsync) {
         if (n == 0) return;
         n--;
@@ -3969,14 +4132,25 @@ void D3D12Backend::WaitGpuFrame(uint64_t n) {
     // the render thread may not have taken that present yet: the title has recorded it, so it comes
     auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (presents_seen_.load() <= n) {
-        if (std::chrono::steady_clock::now() > until) return;
+        if (std::chrono::steady_clock::now() > until) {
+            static int logged = 0;
+            if (logged++ < 4)
+                LOGR("d3d12: the title waited 2 s for present %llu, which the render thread has not made (it is at %llu)",
+                     (unsigned long long)n, (unsigned long long)presents_seen_.load());
+            return;
+        }
         std::this_thread::yield();
     }
     uint64_t v = present_fence_[n % 4].load();
     if (!v || fence_->GetCompletedValue() >= v) return;
     thread_local HANDLE event = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
     fence_->SetEventOnCompletion(v, event);
-    WaitForSingleObject(event, 2000);
+    if (WaitForSingleObject(event, 2000) == WAIT_TIMEOUT) {
+        static int logged = 0;
+        if (logged++ < 4)
+            LOGR("d3d12: the title waited 2 s for the GPU to finish present %llu (fence %llu, done %llu)",
+                 (unsigned long long)n, (unsigned long long)v, (unsigned long long)fence_->GetCompletedValue());
+    }
 }
 
 void WaitGpuFrame(uint64_t n) {

@@ -85,7 +85,7 @@ void SetVisible(bool on) {
         g_visible = on;
     }
     g_visible_cv.notify_all();
-    LOGI("app: %s", on ? "in front" : "in the background");
+    LOGR("app: %s", on ? "in front" : "in the background");
 }
 
 // UI thread: the window's size in pixels, its DIPs times the view's scale (200% on a console's 1080p)
@@ -97,20 +97,15 @@ void UpdateSizes() {
         scale = wgd::DisplayInformation::GetForCurrentView().RawPixelsPerViewPixel();
     } catch (...) {
     }
-    g_pixel_w = std::max<uint32_t>(1, uint32_t(std::lround(b.Width * scale)));
-    g_pixel_h = std::max<uint32_t>(1, uint32_t(std::lround(b.Height * scale)));
-    if (g_xbox) {
-        // a console's TV mode: the swap chain at the HDMI mode's size (4K on a One X or Series X), not the view's
-        try {
-            auto mode = wgd::Core::HdmiDisplayInformation::GetForCurrentView().GetCurrentDisplayMode();
-            if (mode) {
-                g_pixel_w = mode.ResolutionWidthInRawPixels();
-                g_pixel_h = mode.ResolutionHeightInRawPixels();
-                if (mode.RefreshRate() > 1) g_refresh = float(mode.RefreshRate());
-            }
-        } catch (...) {
-        }
-    }
+    // worked out whole before it is published: a renderer reading a half written size made its swap chain again
+    uint32_t w = std::max<uint32_t>(1, uint32_t(std::lround(b.Width * scale)));
+    uint32_t h = std::max<uint32_t>(1, uint32_t(std::lround(b.Height * scale)));
+    // the view's pixels only, as the 360 port's: HdmiDisplayInformation is left alone (a suspect in the One's black flashes)
+    if (w != g_pixel_w || h != g_pixel_h)
+        LOGR("app: window %ux%u (view %.0fx%.0f at %.2f) -> %ux%u", g_pixel_w.load(), g_pixel_h.load(), b.Width,
+             b.Height, scale, w, h);
+    g_pixel_w = w;
+    g_pixel_h = h;
 }
 
 // the guest stack of a crash on a guest thread goes to the log; the exception then goes on to the system
@@ -506,6 +501,12 @@ struct App : winrt::implements<App, wac::IFrameworkViewSource, wac::IFrameworkVi
         wuc::SystemNavigationManager::GetForCurrentView().BackRequested(
             [](const wf::IInspectable&, const wuc::BackRequestedEventArgs& e) { e.Handled(true); });
         window.SizeChanged([](const wuc::CoreWindow&, const wuc::WindowSizeChangedEventArgs&) { UpdateSizes(); });
+        // for the log: a console's guide or overlays take the focus without hiding the window
+        window.Activated([](const wuc::CoreWindow&, const wuc::WindowActivatedEventArgs& e) {
+            static const char* states[] = {"code activated", "deactivated", "pointer activated"};
+            int s = int(e.WindowActivationState());
+            LOGR("app: window %s", s >= 0 && s < 3 ? states[s] : "?");
+        });
         window.VisibilityChanged(
             [](const wuc::CoreWindow&, const wuc::VisibilityChangedEventArgs& e) {
                 if (!e.Visible()) uwp::ClearKeys();  // a key let go elsewhere never comes back up

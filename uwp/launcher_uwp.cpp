@@ -13,8 +13,10 @@
 // and the performance overlay (uwp/overlay_uwp.cpp). Saves makes and restores .zip backups of the saves, on the console
 // (LocalState\copias) or a USB drive (its NFSMW Black Edition folder).
 //
-// The launcher draws through a small Direct3D 12 renderer of its own on the window's swap chain, released before the
-// game's backend (sdk/runtime/gpu/d3d12.cpp) makes its own on the same window.
+// The launcher draws through a small renderer of its own on the window's swap chain, released before the game's backend
+// (sdk/runtime/gpu/d3d12.cpp) makes its own on the same window: Direct3D 11, as the original Xbox ports that run on the
+// One draw (BtVS_recomp; gen1recomp through ANGLE), or the Direct3D 12 one it had first (black frames and a hung GPU on
+// the One), kept for later and chosen by a file LocalState\launcher_d3d12.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -22,7 +24,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d3d11.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <fileapifromapp.h>
 #include <wincodec.h>
@@ -55,6 +59,7 @@
 #include <vector>
 
 #include <imgui.h>
+#include <backends/imgui_impl_dx11.h>
 #include <backends/imgui_impl_dx12.h>
 #include <toml++/toml.hpp>
 
@@ -75,7 +80,7 @@ namespace ws = winrt::Windows::Storage;
 namespace wf = winrt::Windows::Foundation;
 
 namespace uwp {
-void FeedPad(ImGuiIO& io, bool hold_off);  // ui_uwp.cpp
+void FeedPadAsKeys(ImGuiIO& io, bool hold_off);  // ui_uwp.cpp
 }
 
 namespace {
@@ -353,18 +358,196 @@ bool DecodeImage(const std::vector<uint8_t>& bytes, std::vector<uint8_t>& rgba, 
     return SUCCEEDED(conv->CopyPixels(nullptr, w * 4, UINT(rgba.size()), rgba.data()));
 }
 
-// ---------------------------------------------------------------- the renderer
+// ---------------------------------------------------------------- the renderers
+// what the launcher asks of one
 class Renderer {
 public:
-    static constexpr int kFrames = 2;
     static constexpr int kSlots = 3;  // the font atlas, the backdrop, the icon
 
-    bool Init() {
+    virtual ~Renderer() = default;
+    virtual bool Init() = 0;
+    // an RGBA image into slot 1 or 2, as ImGui's texture id; 0 when it could not be made
+    virtual ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) = 0;
+    virtual void NewFrame() = 0;
+    virtual void Render() = 0;
+    // the GPU done with everything sent, before the font atlas's texture goes
+    virtual void Idle() = 0;
+    virtual void InvalidateFonts() = 0;  // the font texture made again at the next NewFrame
+    // every GPU object let go, the swap chain last, so the game's backend can take the window
+    virtual void Shutdown() = 0;
+    uint32_t Width() const { return w_; }
+    uint32_t Height() const { return h_; }
+
+protected:
+    // for the log: how fast it draws, the first half minute
+    void CountFrame(uint32_t w, uint32_t h) {
+        using clock = std::chrono::steady_clock;
+        auto now = clock::now();
+        if (!second_.time_since_epoch().count()) second_ = now;
+        frames_++;
+        if (double el = std::chrono::duration<double>(now - second_).count(); el >= 2.0) {
+            if (reports_++ < 15) LOGR("launcher: %.1f frames/s, %ux%u", frames_ / el, w, h);
+            frames_ = 0;
+            second_ = now;
+        }
+    }
+
+    uint32_t w_ = 0, h_ = 0;
+    int bad_presents_ = 0;
+
+private:
+    uint32_t frames_ = 0;
+    int reports_ = 0;
+    std::chrono::steady_clock::time_point second_{};
+};
+
+// Direct3D 11: dynamic buffers and textures made with their data, which the driver keeps in step with the GPU itself
+class Renderer11 final : public Renderer {
+public:
+    bool Init() override {
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+        D3D_FEATURE_LEVEL got{};
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &dev_, &got, &ctx_);
+        if (FAILED(hr)) {
+            LOGE("launcher: no Direct3D 11 device (%08lX)", (unsigned long)hr);
+            return false;
+        }
+        ComPtr<IDXGIDevice1> dd;
+        ComPtr<IDXGIAdapter> ad;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(dev_.As(&dd)) || FAILED(dd->GetAdapter(&ad)) || FAILED(ad->GetParent(IID_PPV_ARGS(&factory)))) {
+            LOGE("launcher: no DXGI factory");
+            return false;
+        }
+        uwp::ScreenPixels(w_, h_);
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width = w_;
+        sd.Height = h_;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sd.Scaling = DXGI_SCALING_STRETCH;
+        sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;  // the frame's alpha is not the window's
+        hr = factory->CreateSwapChainForCoreWindow(dev_.Get(), uwp::CoreWindowUnknown(), &sd, nullptr, &swap_);
+        if (FAILED(hr)) {
+            LOGE("launcher: no swap chain (%08lX)", (unsigned long)hr);
+            return false;
+        }
+        View();
+        if (!ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get())) return false;
+        imgui_ = true;
+        LOGR("launcher: Direct3D 11, feature level %X, %ux%u", unsigned(got), w_, h_);
+        return true;
+    }
+
+    ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) override {
+        if (!dev_ || slot < 1 || slot >= kSlots || rgba.size() < size_t(w) * h * 4) return ImTextureID(0);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{rgba.data(), w * 4, 0};
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(dev_->CreateTexture2D(&td, &data, &tex))) return ImTextureID(0);
+        srv_[slot].Reset();
+        if (FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &srv_[slot]))) return ImTextureID(0);
+        return (ImTextureID)srv_[slot].Get();
+    }
+
+    void NewFrame() override { ImGui_ImplDX11_NewFrame(); }
+    void InvalidateFonts() override { ImGui_ImplDX11_InvalidateDeviceObjects(); }
+    void Idle() override {
+        if (ctx_) ctx_->Flush();
+    }
+
+    void Render() override {
+        Resize();
+        if (!rtv_) return;
+        const float black[4] = {0, 0, 0, 1};
+        ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+        ctx_->ClearRenderTargetView(rtv_.Get(), black);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        HRESULT hr = swap_->Present(1, 0);
+        if (hr != S_OK && bad_presents_++ < 8)
+            LOGR("launcher: Present %08lX (device %08lX)", (unsigned long)hr, (unsigned long)dev_->GetDeviceRemovedReason());
+        CountFrame(w_, h_);
+    }
+
+    void Shutdown() override {
+        if (!dev_) return;
+        if (imgui_) ImGui_ImplDX11_Shutdown();
+        imgui_ = false;
+        for (auto& s : srv_) s.Reset();
+        rtv_.Reset();
+        // let go now, not at the driver's leisure: the game's Direct3D 12 swap chain takes the same window next
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+        swap_.Reset();
+        ctx_.Reset();
+        dev_.Reset();
+    }
+
+private:
+    void View() {
+        ComPtr<ID3D11Texture2D> bb;
+        if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(&bb)))) dev_->CreateRenderTargetView(bb.Get(), nullptr, &rtv_);
+    }
+
+    // a PC's window can change size; a console's cannot
+    void Resize() {
+        uint32_t w, h;
+        uwp::ScreenPixels(w, h);
+        if (w == w_ && h == h_) return;
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+        rtv_.Reset();
+        if (SUCCEEDED(swap_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0))) {
+            w_ = w;
+            h_ = h;
+        }
+        View();
+    }
+
+    ComPtr<ID3D11Device> dev_;
+    ComPtr<ID3D11DeviceContext> ctx_;
+    ComPtr<IDXGISwapChain1> swap_;
+    ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<ID3D11ShaderResourceView> srv_[kSlots];
+    bool imgui_ = false;
+};
+
+// Direct3D 12, the launcher's first renderer: on the Xbox One it drew black frames and the GPU hung (kept for later)
+class Renderer12 final : public Renderer {
+public:
+    static constexpr int kFrames = 3;  // as the 360 port's presenter
+
+    bool Init() override {
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
         if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev_)))) return false;
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) return false;
+        // high priority, as the 360 port's queue; at normal (the suspect) the One's GPU read the upload heap as zeros
+        // for half a second every two (frames drawn black) and hung
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
+            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) return false;
+        }
+        LOGR("launcher: command queue at %s priority", qd.Priority ? "high" : "normal");
+        // the heaps the CPU writes or reads made not zeroed, as the 360 port makes its own
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+        if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))))
+            no_zero_ = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        LOGR("launcher: upload heaps %s", no_zero_ ? "not zeroed" : "zeroed (no OPTIONS7)");
         uwp::ScreenPixels(w_, h_);
         DXGI_SWAP_CHAIN_DESC1 sd{};
         sd.Width = w_;
@@ -375,6 +558,9 @@ public:
         sd.BufferCount = kFrames;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         sd.Scaling = DXGI_SCALING_STRETCH;
+        // the frame's alpha is not the window's: left unspecified, the console composed it over the window's
+        // background, the splash colour showing through and flickering as the alpha changed
+        sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         ComPtr<IDXGISwapChain1> sc1;
         HRESULT hr = factory_->CreateSwapChainForCoreWindow(queue_.Get(), uwp::CoreWindowUnknown(), &sd, nullptr, &sc1);
         if (FAILED(hr)) {
@@ -400,8 +586,11 @@ public:
         return true;
     }
 
-    // an RGBA image into descriptor slot 1 or 2, as ImGui's texture id; 0 when it could not be made
-    ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+    void NewFrame() override { ImGui_ImplDX12_NewFrame(); }
+    void InvalidateFonts() override { ImGui_ImplDX12_InvalidateDeviceObjects(); }
+
+    // into descriptor slot 1 or 2
+    ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) override {
         if (!dev_ || slot < 1 || slot >= kSlots || rgba.size() < size_t(w) * h * 4) return ImTextureID(0);
         D3D12_HEAP_PROPERTIES dp{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC td{};
@@ -413,7 +602,7 @@ public:
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1;
         ComPtr<ID3D12Resource> tex, up;
-        if (FAILED(dev_->CreateCommittedResource(&dp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+        if (FAILED(dev_->CreateCommittedResource(&dp, NoZero(dp), &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                  IID_PPV_ARGS(&tex))))
             return ImTextureID(0);
         UINT64 pitch = (UINT64(w) * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~UINT64(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
@@ -427,7 +616,7 @@ public:
         bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         void* p = nullptr;
-        if (FAILED(dev_->CreateCommittedResource(&upp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        if (FAILED(dev_->CreateCommittedResource(&upp, NoZero(upp), &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                  IID_PPV_ARGS(&up))) ||
             FAILED(up->Map(0, nullptr, &p)))
             return ImTextureID(0);
@@ -461,10 +650,11 @@ public:
         return (ImTextureID)(uintptr_t)gpu.ptr;
     }
 
-    void Render() {
+    void Render() override {
         Resize();
         uint32_t i = swap_->GetCurrentBackBufferIndex();
         Wait(frame_fence_[i]);
+        CheckReadback(i);
         alloc_[i]->Reset();
         cl_->Reset(alloc_[i].Get(), nullptr);
         Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -476,24 +666,131 @@ public:
         ID3D12DescriptorHeap* heaps[] = {srv_.Get()};
         cl_->SetDescriptorHeaps(1, heaps);
         ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
-        Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+        Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        CopyRows(i);
+        Barrier(bb_[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
         cl_->Close();
         ID3D12CommandList* lists[] = {cl_.Get()};
         queue_->ExecuteCommandLists(1, lists);
-        swap_->Present(1, 0);
+        // a sync interval of 1: the 360 port's (none, tearing allowed) left the black flashes as they were, and in the
+        // game it hung the One's GPU at a present
+        HRESULT hr = swap_->Present(1, 0);
         queue_->Signal(fence_.Get(), ++value_);
         frame_fence_[i] = value_;
+        // for the log: the console showed its splash colour between the launcher's frames
+        if (hr != S_OK && bad_presents_++ < 8)
+            LOGR("launcher: Present %08lX (device %08lX)", (unsigned long)hr, (unsigned long)dev_->GetDeviceRemovedReason());
+        using clock = std::chrono::steady_clock;
+        auto now = clock::now();
+        if (!second_.time_since_epoch().count()) second_ = now;
+        frames_++;
+        if (double el = std::chrono::duration<double>(now - second_).count(); el >= 2.0) {
+            if (reports_++ < 15) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO loc{}, sys{};
+                ComPtr<IDXGIAdapter> a;
+                ComPtr<IDXGIAdapter3> a3;
+                if (SUCCEEDED(factory_->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&a))) &&
+                    SUCCEEDED(a.As(&a3))) {
+                    a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &loc);
+                    a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &sys);
+                }
+                LOGR("launcher: %.1f frames/s, %ux%u; video memory %llu of %llu MB, system %llu of %llu MB",
+                     frames_ / el, w_, h_, (unsigned long long)(loc.CurrentUsage >> 20),
+                     (unsigned long long)(loc.Budget >> 20), (unsigned long long)(sys.CurrentUsage >> 20),
+                     (unsigned long long)(sys.Budget >> 20));
+            }
+            frames_ = 0;
+            second_ = now;
+        }
     }
 
-    // every GPU object let go, the swap chain last, so the game's backend can take the window
-    // the GPU done with everything sent, before the font atlas's texture goes
-    void Idle() { Wait(value_); }
+    // the One's black flashes: rows of every presented frame read back, so the log tells a black frame the
+    // launcher made from a picture the console or the TV blanked
+    static constexpr int kRows = 7;
+    uint32_t RowPitch() const { return (w_ * 4 + 255) & ~255u; }
+    void CopyRows(uint32_t i) {
+        uint64_t size = uint64_t(RowPitch()) * kRows;
+        if (!rb_[i] || rb_size_[i] != size) {
+            rb_[i].Reset();
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = size;
+            bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(dev_->CreateCommittedResource(&hp, NoZero(hp), &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                     nullptr, IID_PPV_ARGS(&rb_[i]))))
+                return;
+            rb_size_[i] = size;
+        }
+        for (int r = 0; r < kRows; r++) {
+            UINT y = UINT(uint64_t(h_) * (r + 1) / (kRows + 1));
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = rb_[i].Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Offset = uint64_t(RowPitch()) * r;
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, w_, 1, 1, RowPitch()};
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = bb_[i].Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_BOX box{0, y, 0, w_, y + 1, 1};
+            cl_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        ImDrawData* dd = ImGui::GetDrawData();
+        rb_lists_[i] = dd ? dd->CmdListsCount : -1;
+        rb_vtx_[i] = dd ? dd->TotalVtxCount : -1;
+        rb_frame_[i] = ++rb_frames_;
+        rb_pending_[i] = true;
+    }
+    void CheckReadback(uint32_t i) {
+        if (!rb_pending_[i] || !rb_[i]) return;
+        rb_pending_[i] = false;
+        uint8_t* p = nullptr;
+        D3D12_RANGE rr{0, SIZE_T(rb_size_[i])};
+        if (FAILED(rb_[i]->Map(0, &rr, reinterpret_cast<void**>(&p)))) return;
+        uint64_t sum = 0, n = 0;
+        uint32_t brightest = 0;
+        for (int r = 0; r < kRows; r++)
+            for (uint32_t x = 0; x < w_; x += 4) {
+                const uint8_t* px = p + size_t(RowPitch()) * r + size_t(x) * 4;
+                uint32_t v = std::max({px[0], px[1], px[2]});
+                sum += v;
+                n++;
+                brightest = std::max(brightest, v);
+            }
+        D3D12_RANGE none{0, 0};
+        rb_[i]->Unmap(0, &none);
+        double mean = n ? double(sum) / double(n) : 0;
+        bool black = brightest < 8;
+        auto now = std::chrono::steady_clock::now();
+        if (rb_frame_[i] % 600 == 1 && rb_logs_ < 200) {
+            rb_logs_++;
+            LOGR("launcher: frame %llu read back: mean %.1f, brightest %u (%d lists, %d vertices)",
+                 (unsigned long long)rb_frame_[i], mean, brightest, rb_lists_[i], rb_vtx_[i]);
+        }
+        if (black != rb_black_ && rb_logs_ < 200) {
+            rb_logs_++;
+            double ms = std::chrono::duration<double, std::milli>(now - rb_since_).count();
+            if (black)
+                LOGR("launcher: frame %llu presented BLACK (mean %.1f; %d lists, %d vertices), after %.0f ms of picture",
+                     (unsigned long long)rb_frame_[i], mean, rb_lists_[i], rb_vtx_[i], ms);
+            else
+                LOGR("launcher: frame %llu has its picture again (mean %.1f), after %.0f ms black",
+                     (unsigned long long)rb_frame_[i], mean, ms);
+            rb_black_ = black;
+            rb_since_ = now;
+        }
+    }
 
-    void Shutdown() {
+    void Idle() override { Wait(value_); }
+
+    void Shutdown() override {
         if (!dev_) return;
         Wait(value_);
         ImGui_ImplDX12_Shutdown();
         for (auto& t : textures_) t.Reset();
+        for (auto& r : rb_) r.Reset();
         for (auto& b : bb_) b.Reset();
         swap_.Reset();
         cl_.Reset();
@@ -507,9 +804,6 @@ public:
         if (event_) CloseHandle(event_);
         event_ = nullptr;
     }
-
-    uint32_t Width() const { return w_; }
-    uint32_t Height() const { return h_; }
 
 private:
     void Views() {
@@ -526,9 +820,15 @@ private:
         uint32_t w, h;
         uwp::ScreenPixels(w, h);
         if (w == w_ && h == h_) return;
+        bool log = resize_logs_++ < 10;
+        if (log) LOGR("launcher: swap chain %ux%u -> %ux%u", w_, h_, w, h);
         Wait(value_);
         for (auto& b : bb_) b.Reset();
-        if (FAILED(swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) return;
+        if (HRESULT hr = swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0); FAILED(hr)) {
+            if (log) LOGR("launcher: ResizeBuffers %08lX", (unsigned long)hr);
+            Views();  // the old buffers again: drawing on with none was the GPU's undoing
+            return;
+        }
         w_ = w;
         h_ = h;
         Views();
@@ -540,6 +840,9 @@ private:
         WaitForSingleObject(event_, INFINITE);
     }
 
+    D3D12_HEAP_FLAGS NoZero(const D3D12_HEAP_PROPERTIES& h) const {
+        return h.Type == D3D12_HEAP_TYPE_UPLOAD || h.Type == D3D12_HEAP_TYPE_READBACK ? no_zero_ : D3D12_HEAP_FLAG_NONE;
+    }
     void Barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -560,10 +863,28 @@ private:
     ComPtr<ID3D12Resource> bb_[kFrames];
     ComPtr<ID3D12Resource> textures_[kSlots];
     ComPtr<ID3D12Fence> fence_;
+    int reports_ = 0, resize_logs_ = 0;
+    D3D12_HEAP_FLAGS no_zero_ = D3D12_HEAP_FLAG_NONE;
+    ComPtr<ID3D12Resource> rb_[kFrames];
+    uint64_t rb_size_[kFrames] = {}, rb_frame_[kFrames] = {}, rb_frames_ = 0;
+    int rb_lists_[kFrames] = {}, rb_vtx_[kFrames] = {}, rb_logs_ = 0;
+    bool rb_pending_[kFrames] = {}, rb_black_ = false;
+    std::chrono::steady_clock::time_point rb_since_ = std::chrono::steady_clock::now();
+    uint32_t frames_ = 0;
+    std::chrono::steady_clock::time_point second_{};
     HANDLE event_ = nullptr;
     uint64_t value_ = 0, frame_fence_[kFrames] = {};
-    uint32_t rtv_inc_ = 0, srv_inc_ = 0, w_ = 0, h_ = 0;
+    uint32_t rtv_inc_ = 0, srv_inc_ = 0;
 };
+
+std::unique_ptr<Renderer> MakeRenderer() {
+    std::error_code ec;
+    if (fs::exists(uwp::LocalState() / "launcher_d3d12", ec)) {
+        LOGR("launcher: Direct3D 12 (LocalState\\launcher_d3d12)");
+        return std::make_unique<Renderer12>();
+    }
+    return std::make_unique<Renderer11>();
+}
 
 // ---------------------------------------------------------------- the game check
 enum class Check { None, Checking, Good, Other, Bad, NoAccess };
@@ -839,12 +1160,13 @@ public:
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr;
-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
+        // keyboard navigation only, as the 360's: the controller comes in as keys (uwp::FeedPadAsKeys)
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.BackendPlatformName = "uwp_launcher";
         LoadFonts();
-        if (!renderer_.Init()) {
+        if (!renderer_->Init()) {
             LOGE("launcher: no renderer; starting the remembered game, if any");
-            renderer_.Shutdown();
+            renderer_->Shutdown();
             ImGui::DestroyContext();
             return !choice_.game.empty();
         }
@@ -857,9 +1179,9 @@ public:
                 continue;
             }
             Frame(play);
-            renderer_.Render();
+            renderer_->Render();
         }
-        renderer_.Shutdown();
+        renderer_->Shutdown();
         ImGui::DestroyContext();
         for (auto& t : jobs_)
             if (t.joinable()) t.join();
@@ -1001,7 +1323,7 @@ private:
                 uint32_t w = 0, h = 0;
                 if (!DecodeImage(ReadAll((dir / name).wstring()), rgba, w, h)) continue;
                 size = ImVec2(float(w), float(h));
-                return renderer_.Texture(slot, rgba, w, h);
+                return renderer_->Texture(slot, rgba, w, h);
             }
             return ImTextureID(0);
         };
@@ -1390,8 +1712,8 @@ private:
         ImGuiIO& io = ImGui::GetIO();
         if (fonts_dirty_) {
             fonts_dirty_ = false;
-            renderer_.Idle();
-            ImGui_ImplDX12_InvalidateDeviceObjects();  // the font texture made again at the next NewFrame
+            renderer_->Idle();
+            renderer_->InvalidateFonts();
             io.Fonts->Clear();
             LoadFonts();
         }
@@ -1400,12 +1722,12 @@ private:
         auto now = clock::now();
         io.DeltaTime = std::max(std::chrono::duration<float>(now - last).count(), 1.0f / 240);
         last = now;
-        io.DisplaySize = ImVec2(float(renderer_.Width()), float(renderer_.Height()));
+        io.DisplaySize = ImVec2(float(renderer_->Width()), float(renderer_->Height()));
         // presses held from the app's start (the console's A that opened it) wait for release
         uwp::RawPad pad = uwp::ReadAnyPad();
         bool any = pad.buttons || std::fabs(pad.lx) > 0.3f || std::fabs(pad.ly) > 0.3f;
         if (!any) released_ = true;
-        uwp::FeedPad(io, !released_);
+        uwp::FeedPadAsKeys(io, !released_);
 
         std::lock_guard lock(lock_);
         if (!picked_.empty()) {
@@ -1413,9 +1735,9 @@ private:
             picked_.clear();
             Choose(p, true);
         }
-        ImGui_ImplDX12_NewFrame();
+        renderer_->NewFrame();
         ImGui::NewFrame();
-        Draw(play, released_ && any);
+        Draw(play);
         ImGui::Render();
     }
 
@@ -1472,7 +1794,7 @@ private:
     }
     float S(float v) const { return std::round(v * scale_); }
 
-    void Draw(bool& play, bool pressed_now) {
+    void Draw(bool& play) {
         Backdrop();
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->Pos);
@@ -1531,7 +1853,7 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(26), S(20)));
 
         DrawHeader();
-        DrawGamePanel(play, pressed_now);
+        DrawGamePanel(play);
         ImGui::Dummy(ImVec2(0, S(2)));
         DrawTabs();
 
@@ -1547,7 +1869,6 @@ private:
         ImGui::EndChild();
         Note(T(kFooter));
 
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && CanPlay()) play = true;
         ImGui::PopStyleVar();
         ImGui::End();
         ImGui::PopFont();
@@ -1609,9 +1930,11 @@ private:
 
     bool CanPlay() const { return !choice_.game.empty() && (check_ == Check::Good || check_ == Check::Other); }
 
-    void DrawGamePanel(bool& play, bool pressed_now) {
+    void DrawGamePanel(bool& play) {
+        // flattened, as the 360's: from PLAY (where the focus starts) up goes to the language and down to the tabs
         ImGui::BeginChild("##game", ImVec2(0, 0),
-                          ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+                          ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding |
+                              ImGuiChildFlags_NavFlattened);
         Section(T(kGame));
         if (choice_.game.empty()) {
             ImGui::TextDisabled("%s", T(kNoGame));
@@ -1657,7 +1980,13 @@ private:
         // the count before the remembered game starts
         if (count_from_ && !count_cancelled_) {
             double gone = std::chrono::duration<double>(std::chrono::steady_clock::now() - *count_from_).count();
-            if ((pressed_now || ImGui::IsMouseClicked(0)) && gone > 0.3) {
+            // as the 360's: any key that reaches ImGui (the controller's D-pad, stick, A, B, LB, RB), a click or
+            // the mouse moving; X, Y, the triggers and Menu do not
+            ImGuiIO& io = ImGui::GetIO();
+            bool key = ImGui::IsAnyMouseDown() || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END && !key; k++)
+                key = ImGui::IsKeyPressed(ImGuiKey(k), false);
+            if (key && gone > 0.3) {
                 count_cancelled_ = true;
             } else if (gone >= 3.0 && CanPlay()) {
                 play = true;
@@ -1686,7 +2015,7 @@ private:
     void DrawBrowser(bool& play) {
         (void)play;
         bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
-        bool back = !popup && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false));
+        bool back = !popup && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
         bool at_root = stack_.empty();
         if (!at_root && back && !listing_) {
             stack_.pop_back();
@@ -1875,7 +2204,7 @@ private:
 
     void DrawPicker() {
         bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
-        if (!popup && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
+        if (!popup && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             if (confirm_) confirm_.reset();
             else picker_ = Picker::None;
             return;
@@ -1963,7 +2292,7 @@ private:
     }
 
     uwp::LaunchChoice& choice_;
-    Renderer renderer_;
+    std::unique_ptr<Renderer> renderer_ = MakeRenderer();
     std::map<std::wstring, std::unique_ptr<std::vector<uint8_t>>> font_files_;  // read once, every size
     bool fonts_dirty_ = false;  // the language changed: the atlas is made again before the next frame
     ImFont* font_ = nullptr;
