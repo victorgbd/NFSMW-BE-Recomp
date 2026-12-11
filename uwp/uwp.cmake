@@ -53,6 +53,12 @@ string(REPLACE "ctx->SetGraphicsRoot32BitConstants(0, 16, &vertex_constant_buffe
        "ctx->SetGraphicsRoot32BitConstants(0, 16, &vertex_constant_buffer, 0);
     ImGui_UwpBindSampler(ctx, bd->pd3dDevice, bd->pd3dSrvDescHeap);"
        IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "\"main\", \"vs_5_0\", 0, 0,"
+       "\"main\", g_imgui_uwp_sm51 ? \"vs_5_1\" : \"vs_5_0\", g_imgui_uwp_o3 ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : 0u, 0,"
+       IMGUI_DX12 "${IMGUI_DX12}")
+string(REPLACE "\"main\", \"ps_5_0\", 0, 0,"
+       "\"main\", g_imgui_uwp_sm51 ? \"ps_5_1\" : \"ps_5_0\", g_imgui_uwp_o3 ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : 0u, 0,"
+       IMGUI_DX12 "${IMGUI_DX12}")
 set(IMGUI_DX12_UWP ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_dx12_uwp.cpp)
 set(IMGUI_DX12_OLD "")
 if(EXISTS ${IMGUI_DX12_UWP})

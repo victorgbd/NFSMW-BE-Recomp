@@ -82,7 +82,7 @@ namespace wf = winrt::Windows::Foundation;
 namespace uwp {
 void FeedPadAsKeys(ImGuiIO& io, bool hold_off);  // ui_uwp.cpp
 }
-extern bool g_imgui_uwp_keep_mapped, g_imgui_uwp_heap_sampler;  // uwp/imgui_dx12_uwp.inc
+extern bool g_imgui_uwp_keep_mapped, g_imgui_uwp_heap_sampler, g_imgui_uwp_sm51, g_imgui_uwp_o3;  // uwp/imgui_dx12_uwp.inc
 void ImGui_UwpReleaseSampler();
 
 namespace {
@@ -540,11 +540,15 @@ public:
           warm_(tests.find("warm") != std::string::npos), jitter_(tests.find("jitter") != std::string::npos) {
         g_imgui_uwp_keep_mapped = tests.find("mapped") != std::string::npos;
         g_imgui_uwp_heap_sampler = tests.find("sampler") != std::string::npos;
-        LOGR("launcher: Direct3D 12 tests:%s%s%s%s%s%s", g_imgui_uwp_keep_mapped ? " mapped" : "", sync_ ? " sync" : "",
-             ring_ ? " ring" : "", warm_ ? " warm" : "", jitter_ ? " jitter" : "",
-             g_imgui_uwp_heap_sampler ? " sampler" : "");
+        g_imgui_uwp_sm51 = tests.find("sm51") != std::string::npos;
+        g_imgui_uwp_o3 = tests.find("o3") != std::string::npos;
+        LOGR("launcher: Direct3D 12 tests:%s%s%s%s%s%s%s%s", g_imgui_uwp_keep_mapped ? " mapped" : "",
+             sync_ ? " sync" : "", ring_ ? " ring" : "", warm_ ? " warm" : "", jitter_ ? " jitter" : "",
+             g_imgui_uwp_heap_sampler ? " sampler" : "", g_imgui_uwp_sm51 ? " sm51" : "", g_imgui_uwp_o3 ? " o3" : "");
     }
-    ~Renderer12() override { g_imgui_uwp_keep_mapped = g_imgui_uwp_heap_sampler = false; }
+    ~Renderer12() override {
+        g_imgui_uwp_keep_mapped = g_imgui_uwp_heap_sampler = g_imgui_uwp_sm51 = g_imgui_uwp_o3 = false;
+    }
 
     bool Init() override {
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
@@ -607,8 +611,18 @@ public:
         return true;
     }
 
-    void NewFrame() override { ImGui_ImplDX12_NewFrame(); }
-    void InvalidateFonts() override { ImGui_ImplDX12_InvalidateDeviceObjects(); }
+    // the device objects made here, not inside NewFrame, to log whether the shaders compiled (a test's shader model)
+    void NewFrame() override {
+        if (!objects_) {
+            objects_ = true;
+            LOGR("launcher: Direct3D 12 device objects %s", ImGui_ImplDX12_CreateDeviceObjects() ? "made" : "FAILED");
+        }
+        ImGui_ImplDX12_NewFrame();
+    }
+    void InvalidateFonts() override {
+        ImGui_ImplDX12_InvalidateDeviceObjects();
+        objects_ = false;
+    }
 
     // into descriptor slot 1 or 2
     ImTextureID Texture(int slot, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) override {
@@ -996,6 +1010,7 @@ private:
     HANDLE event_ = nullptr;
     uint64_t value_ = 0, frame_fence_[kFrames] = {};
     uint32_t rtv_inc_ = 0, srv_inc_ = 0;
+    bool objects_ = false;
     bool sync_ = false, ring_ = false, warm_ = false, jitter_ = false;
 };
 

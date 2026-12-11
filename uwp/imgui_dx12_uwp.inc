@@ -18,6 +18,10 @@ bool g_imgui_uwp_keep_mapped = false;
 // "sampler": the root signature's sampler from a sampler heap, as the 360 port's drawer and the game's backend take
 // theirs, in place of ImGui's static sampler (made with the device objects, so set before the first frame)
 bool g_imgui_uwp_heap_sampler = false;
+
+// "sm51": the shaders compiled for shader model 5.1, as the 360 port's drawer has its bytecode; "o3": at optimization
+// level 3, as fxc builds that bytecode (ImGui passes 0, level 1)
+bool g_imgui_uwp_sm51 = false, g_imgui_uwp_o3 = false;
 static ID3D12DescriptorHeap* g_imgui_uwp_smp_heap = nullptr;
 static void ImGui_UwpBindSampler(ID3D12GraphicsCommandList* ctx, ID3D12Device* dev, ID3D12DescriptorHeap* srv) {
     if (!g_imgui_uwp_heap_sampler) return;
